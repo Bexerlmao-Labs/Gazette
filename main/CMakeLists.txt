@@ -1,0 +1,3 @@
+idf_component_register(SRCS "paperDisplay.c"
+                    INCLUDE_DIRS "."
+                    REQUIRES despi_c02)

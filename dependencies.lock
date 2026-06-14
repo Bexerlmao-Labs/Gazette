@@ -1,0 +1,37 @@
+dependencies:
+  idf:
+    source:
+      type: idf
+    version: 6.1.0
+  lvgl/lvgl:
+    component_hash: 184e532558c1c45fefed631f3e235423d22582aafb4630f3e8885c35281a49ae
+    dependencies: []
+    source:
+      registry_url: https://components.espressif.com
+      type: service
+    version: 9.5.0
+  tuanpmt/esp_epaper:
+    component_hash: 09d1c73275bbf0791240a737edf3a950539074cf228f37d9e4b62772b9871c77
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.0.0'
+    - name: lvgl/lvgl
+      registry_url: https://components.espressif.com
+      require: public
+      version: ^9.0.0
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    targets:
+    - esp32
+    - esp32s2
+    - esp32s3
+    - esp32c3
+    - esp32c6
+    version: 2.0.0
+direct_dependencies:
+- tuanpmt/esp_epaper
+manifest_hash: 92709b1a06fae8702643e34bc745da6eda25179653d6d09bef66115a302cfe4c
+target: esp32s3
+version: 2.0.0
