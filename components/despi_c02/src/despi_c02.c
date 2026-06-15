@@ -4,20 +4,32 @@
  *
  * 直接操作 tuanpmt/esp_epaper 的 framebuffer,
  * 内嵌 5x7 字体渲染文字, 硬件 BUSY pin 控制刷新.
+ *
+ * Framebuffer 布局 (双平面 BWR):
+ *   [B/W plane: PLANE_SIZE bytes][Red plane: PLANE_SIZE bytes]
+ *   PLANE_SIZE = (W * H) / 8 = 15000
+ *   总大小 = 30000 bytes
+ *
+ * Color mapping per pixel:
+ *   Black: B/W=0, Red=0  |  White: B/W=1, Red=0  |  Red: B/W=1, Red=1
  */
 
 #include "despi_c02.h"
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
+#include <math.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_log.h"
 #include "epaper.h"
 
 static const char *TAG = "despi_c02";
-#define W 400
-#define H 300
-#define BYTES_PER_ROW  (W / 8)   // 50
+#define W  400
+#define H  300
+#define BYTES_PER_ROW   (W / 8)        // 50
+#define PLANE_SIZE      ((W * H) / 8)  // 15000  — 单个平面字节数
+#define FB_SIZE         (PLANE_SIZE * 2) // 30000 — 双平面总字节数
 
 /* ---- 全局状态 ---- */
 static struct {
@@ -136,54 +148,104 @@ static const uint8_t font5x7[95][5] = {
 #define FONT_W  5
 #define FONT_H  7
 #define CHAR_SPACING  1   // 字符间距 (像素)
+#define LINE_SPACING  2   // 行间距 (像素)
 
-/* ---- 在 framebuffer 中写一个像素 (0=黑, 1=白) ---- */
-static inline void fb_set_pixel(int x, int y, int color)
+/* ================================================================
+ * 底层 — 双平面像素写入
+ *
+ * Framebuffer = [B/W plane: 15KB][Red plane: 15KB]
+ *   B/W plane: 0=black, 1=white
+ *   Red plane: 0=no red, 1=red
+ *
+ * Color mapping:
+ *   BLACK: B/W=0, Red=0 → 黑
+ *   WHITE: B/W=1, Red=0 → 白
+ *   RED:   B/W=1, Red=1 → 红
+ * ================================================================ */
+
+static inline void fb_set_pixel(int x, int y, despi_c02_color_t color)
 {
     if (x < 0 || x >= W || y < 0 || y >= H) return;
-    if (color) g.fb[y * BYTES_PER_ROW + x / 8] |=  (0x80 >> (x & 7));
-    else       g.fb[y * BYTES_PER_ROW + x / 8] &= ~(0x80 >> (x & 7));
+
+    uint32_t idx = (uint32_t)y * BYTES_PER_ROW + (uint32_t)(x / 8);
+    uint8_t  mask = 0x80 >> (x & 7);
+
+    /* -- B/W 平面 (bytes 0..14999) -- */
+    if (color == DESPI_C02_BLACK) {
+        g.fb[idx] &= ~mask;          // B/W = 0 (黑)
+    } else {
+        g.fb[idx] |= mask;           // B/W = 1 (白底 / 红底)
+    }
+
+    /* -- Red 平面 (bytes 15000..29999) -- */
+    if (color == DESPI_C02_RED) {
+        g.fb[PLANE_SIZE + idx] |= mask;   // Red = 1 (显示红色)
+    } else {
+        g.fb[PLANE_SIZE + idx] &= ~mask;  // Red = 0 (无红色)
+    }
 }
 
-/* ---- 在 (x,y) 处画一个字符 (ascii 32-126) ---- */
-static void fb_draw_char(int x, int y, char ch)
+/* ================================================================
+ * 底层 — 字符绘制 (带缩放)
+ * ================================================================ */
+
+static void fb_draw_char(int x, int y, char ch,
+                         despi_c02_color_t color, uint8_t scale)
 {
+    if (scale == 0) scale = 1;
     if (ch < 32 || ch > 126) ch = '?';
     const uint8_t *glyph = font5x7[ch - 32];
 
     for (int col = 0; col < FONT_W; col++) {
         uint8_t bits = glyph[col];
         for (int row = 0; row < FONT_H; row++) {
-            if (bits & (1 << row)) {
-                fb_set_pixel(x + col, y + row, 0);   // 黑像素
+            if (!(bits & (1 << row))) continue;
+
+            if (scale == 1) {
+                fb_set_pixel(x + col, y + row, color);
+            } else {
+                int bx = x + col * scale;
+                int by = y + row * scale;
+                for (uint8_t sy = 0; sy < scale; sy++) {
+                    for (uint8_t sx = 0; sx < scale; sx++) {
+                        fb_set_pixel(bx + sx, by + sy, color);
+                    }
+                }
             }
         }
     }
 }
 
-/* ---- 画一行文字 (处理换行符 \n) ---- */
-static void fb_draw_string(int x, int y, const char *str)
+/* ---- 画一行字符串 (处理换行符 \n) ---- */
+static void fb_draw_string(int x, int y, const char *str,
+                           despi_c02_color_t color, uint8_t scale)
 {
+    if (scale == 0) scale = 1;
     int cx = x, cy = y;
+    int char_w = FONT_W * scale + CHAR_SPACING;
+    int line_h = FONT_H * scale + LINE_SPACING;
+
     while (*str) {
         char ch = *str++;
         if (ch == '\n') {
             cx = x;
-            cy += FONT_H + 2;   // 行间距
+            cy += line_h;
             continue;
         }
-        if (cx + FONT_W > W) {
+        if (cx + char_w > W) {
             cx = x;
-            cy += FONT_H + 2;
+            cy += line_h;
         }
-        fb_draw_char(cx, cy, ch);
-        cx += FONT_W + CHAR_SPACING;
+        fb_draw_char(cx, cy, ch, color, scale);
+        cx += char_w;
     }
 }
 
 /* ================================================================
  * 公共 API
  * ================================================================ */
+
+/* ---- 初始化 ---- */
 
 esp_err_t despi_c02_init(void) {
     despi_c02_pins_t p = DESPI_C02_PINS_DEFAULT();
@@ -197,7 +259,7 @@ esp_err_t despi_c02_init_pins(const despi_c02_pins_t *pins) {
     epd_config_t cfg = {
         .pins  = { pins->busy, pins->rst, pins->dc, pins->cs, pins->sck, pins->mosi },
         .spi   = { .host = SPI2_HOST, .speed_hz = 4000000 },
-        .panel = { .type = EPD_PANEL_SSD16XX_420, .width = 0, .height = 0 },
+        .panel = { .type = EPD_PANEL_GDEY042Z98, .width = 0, .height = 0 },
     };
     esp_err_t ret = epd_init(&cfg, &g.epd);
     if (ret != ESP_OK) {
@@ -216,34 +278,49 @@ esp_err_t despi_c02_init_pins(const despi_c02_pins_t *pins) {
     g.cursor_y = 0;
     g.init = true;
 
-    ESP_LOGI(TAG, "初始化成功 (%dx%d, framebuffer=%d bytes)", W, H, (W * H) / 8);
+    ESP_LOGI(TAG, "初始化成功 (%dx%d, framebuffer=%d bytes, 双平面 BWR)", W, H, FB_SIZE);
     return ESP_OK;
 }
 
+/* ---- 清屏 ---- */
+
 void despi_c02_clear(void) {
+    despi_c02_clear_color(DESPI_C02_WHITE);
+}
+
+void despi_c02_clear_color(despi_c02_color_t color) {
     if (!g.init) return;
-    memset(g.fb, 0xFF, (W * H) / 8);   // 全白
+
+    uint8_t bw_byte, red_byte;
+    switch (color) {
+        case DESPI_C02_BLACK:
+            bw_byte  = 0x00;   // B/W plane: all 0 = black
+            red_byte = 0x00;   // Red plane: all 0 = no red
+            break;
+        case DESPI_C02_RED:
+            bw_byte  = 0xFF;   // B/W plane: all 1 (white base for red)
+            red_byte = 0xFF;   // Red plane: all 1 = show red
+            break;
+        case DESPI_C02_WHITE:
+        default:
+            bw_byte  = 0xFF;   // B/W plane: all 1 = white
+            red_byte = 0x00;   // Red plane: all 0 = no red
+            break;
+    }
+
+    memset(g.fb, bw_byte, PLANE_SIZE);
+    memset(g.fb + PLANE_SIZE, red_byte, PLANE_SIZE);
+
     g.cursor_x = 0;
     g.cursor_y = 0;
 }
 
-void despi_c02_draw_text(int x, int y, const char *text) {
-    if (!g.init || !text) return;
-    fb_draw_string(x, y, text);
-    g.cursor_x = x;
-    g.cursor_y = y;
-}
+/* ---- 刷新 ---- */
 
 esp_err_t despi_c02_refresh(void) {
     if (!g.init) return ESP_ERR_INVALID_STATE;
 
-    ESP_LOGI(TAG, "开始刷新...");
-    /*
-     * epd_flush_framebuffer:
-     *   1. 通过 SPI 将 framebuffer 写入墨水屏 RAM (几毫秒)
-     *   2. 发送 Master Activation 命令
-     *   3. 内部 WAIT(dev) 轮询 BUSY pin 直到刷新完成
-     */
+    ESP_LOGI(TAG, "开始全屏刷新...");
     esp_err_t ret = epd_flush_framebuffer(g.epd, EPD_UPDATE_FULL);
     if (ret == ESP_OK) {
         ESP_LOGI(TAG, "刷新完成");
@@ -253,6 +330,26 @@ esp_err_t despi_c02_refresh(void) {
     return ret;
 }
 
+esp_err_t despi_c02_refresh_partial(void) {
+    if (!g.init) return ESP_ERR_INVALID_STATE;
+
+    /*
+     * GDEY042Z98 (caps=0) 硬件不支持真局部刷新, EPD_UPDATE_PARTIAL
+     * 在 epd_update() 内部会回退为 EPD_UPDATE_FULL.
+     * 此 API 为兼容性预留, 换用支持 Partial 的面板后自动生效.
+     */
+    ESP_LOGI(TAG, "开始局部刷新 (面板不支持时回退全刷)...");
+    esp_err_t ret = epd_flush_framebuffer(g.epd, EPD_UPDATE_PARTIAL);
+    if (ret == ESP_OK) {
+        ESP_LOGI(TAG, "局部刷新完成");
+    } else {
+        ESP_LOGE(TAG, "局部刷新失败: %d", ret);
+    }
+    return ret;
+}
+
+/* ---- 休眠 ---- */
+
 esp_err_t despi_c02_sleep(void) {
     if (!g.init) return ESP_ERR_INVALID_STATE;
     return epd_sleep(g.epd);
@@ -261,4 +358,153 @@ esp_err_t despi_c02_sleep(void) {
 void despi_c02_get_resolution(uint16_t *w, uint16_t *h) {
     if (w) *w = W;
     if (h) *h = H;
+}
+
+/* ================================================================
+ * 像素 & 几何图形
+ * ================================================================ */
+
+void despi_c02_draw_pixel(int x, int y, despi_c02_color_t color) {
+    if (!g.init) return;
+    fb_set_pixel(x, y, color);
+}
+
+/* ---- Bresenham 直线 ---- */
+
+void despi_c02_draw_line(int x0, int y0, int x1, int y1, despi_c02_color_t color) {
+    if (!g.init) return;
+
+    int dx  = abs(x1 - x0);
+    int dy  = -abs(y1 - y0);
+    int sx  = (x0 < x1) ? 1 : -1;
+    int sy  = (y0 < y1) ? 1 : -1;
+    int err = dx + dy;
+    int e2;
+
+    while (1) {
+        fb_set_pixel(x0, y0, color);
+        if (x0 == x1 && y0 == y1) break;
+        e2 = 2 * err;
+        if (e2 >= dy) { err += dy; x0 += sx; }
+        if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+}
+
+/* ---- 空心矩形 ---- */
+
+void despi_c02_draw_rect(int x, int y, int w, int h, despi_c02_color_t color) {
+    if (!g.init || w <= 0 || h <= 0) return;
+
+    int x1 = x + w - 1;
+    int y1 = y + h - 1;
+
+    /* 水平线: 上 + 下 */
+    for (int i = x; i <= x1; i++) {
+        fb_set_pixel(i, y,  color);
+        fb_set_pixel(i, y1, color);
+    }
+    /* 竖直线: 左 + 右 */
+    for (int j = y + 1; j < y1; j++) {
+        fb_set_pixel(x,  j, color);
+        fb_set_pixel(x1, j, color);
+    }
+}
+
+/* ---- 实心矩形 ---- */
+
+void despi_c02_fill_rect(int x, int y, int w, int h, despi_c02_color_t color) {
+    if (!g.init) return;
+
+    /* 边界裁剪 */
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > W) w = W - x;
+    if (y + h > H) h = H - y;
+    if (w <= 0 || h <= 0) return;
+
+    for (int row = 0; row < h; row++) {
+        for (int col = 0; col < w; col++) {
+            fb_set_pixel(x + col, y + row, color);
+        }
+    }
+}
+
+/* ---- 空心圆 (Midpoint 算法) ---- */
+
+void despi_c02_draw_circle(int cx, int cy, int r, despi_c02_color_t color) {
+    if (!g.init || r <= 0) return;
+
+    int x = 0;
+    int y = r;
+    int d = 3 - 2 * r;
+
+    while (y >= x) {
+        fb_set_pixel(cx + x, cy + y, color);
+        fb_set_pixel(cx - x, cy + y, color);
+        fb_set_pixel(cx + x, cy - y, color);
+        fb_set_pixel(cx - x, cy - y, color);
+        fb_set_pixel(cx + y, cy + x, color);
+        fb_set_pixel(cx - y, cy + x, color);
+        fb_set_pixel(cx + y, cy - x, color);
+        fb_set_pixel(cx - y, cy - x, color);
+
+        x++;
+        if (d > 0) {
+            y--;
+            d = d + 4 * (x - y) + 10;
+        } else {
+            d = d + 4 * x + 6;
+        }
+    }
+}
+
+/* ---- 实心圆 ---- */
+
+void despi_c02_fill_circle(int cx, int cy, int r, despi_c02_color_t color) {
+    if (!g.init || r <= 0) return;
+
+    int r2 = r * r;
+    for (int dy = -r; dy <= r; dy++) {
+        int y = cy + dy;
+        if (y < 0 || y >= H) continue;
+
+        /* 当前行对应的最大 x 偏移 */
+        int dx_max = (int)(sqrtf((float)(r2 - dy * dy)) + 0.5f);
+        int x_start = cx - dx_max;
+        int x_end   = cx + dx_max;
+
+        if (x_start < 0) x_start = 0;
+        if (x_end >= W)  x_end = W - 1;
+
+        for (int x = x_start; x <= x_end; x++) {
+            fb_set_pixel(x, y, color);
+        }
+    }
+}
+
+/* ================================================================
+ * 文字
+ * ================================================================ */
+
+void despi_c02_draw_text(int x, int y, const char *text,
+                         despi_c02_color_t color, uint8_t scale) {
+    if (!g.init || !text) return;
+    fb_draw_string(x, y, text, color, scale);
+    g.cursor_x = x;
+    g.cursor_y = y;
+}
+
+/* ================================================================
+ * 图像数据
+ * ================================================================ */
+
+void despi_c02_draw_image(int x, int y, int w, int h, const uint8_t *data) {
+    if (!g.init || !data || w <= 0 || h <= 0) return;
+
+    for (int row = 0; row < h; row++) {
+        for (int col = 0; col < w; col++) {
+            despi_c02_color_t color = (despi_c02_color_t)data[row * w + col];
+            fb_set_pixel(x + col, y + row, color);
+        }
+    }
 }
