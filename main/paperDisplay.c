@@ -102,13 +102,21 @@ void app_main(void)
     }
     despi_c02_draw_text(230, 252, "Checker pattern (fill_rect)", DESPI_C02_BLACK, 1);
 
-    /* ---- 6. 局部刷新 (回退为全刷) ---- */
-    despi_c02_draw_text(10, 280, "Partial refresh (falls back to full on BWR)",
+    /* ---- 6. 局部刷新提示 ---- */
+    despi_c02_draw_text(10, 280, "Partial refresh area ->",
                         DESPI_C02_BLACK, 1);
 
     /* ---- 7. 全屏刷新 ---- */
     despi_c02_refresh();
 
-    /* ---- 8. 休眠 ---- */
+    /* ---- 8. 局刷准备 (清 RAM 白, 不触发刷新) ---- */
+    despi_c02_partial_setup();
+
+    /* ---- 9. 局刷演示: 右下角黑色文字 ---- */
+    despi_c02_fill_rect(200, 270, 190, 25, DESPI_C02_WHITE);
+    despi_c02_draw_text(200, 274, "Partial OK!", DESPI_C02_BLACK, 1);
+    despi_c02_refresh_partial(200, 270, 190, 25);
+
+    /* ---- 10. 休眠 ---- */
     despi_c02_sleep();
 }

@@ -330,16 +330,64 @@ esp_err_t despi_c02_refresh(void) {
     return ret;
 }
 
-esp_err_t despi_c02_refresh_partial(void) {
+/* ---- 局部刷准备: 清 RAM 为白色 (Arduino write 0xFF after base map, no update) ---- */
+
+esp_err_t despi_c02_partial_setup(void) {
     if (!g.init) return ESP_ERR_INVALID_STATE;
 
     /*
-     * GDEY042Z98 (caps=0) 硬件不支持真局部刷新, EPD_UPDATE_PARTIAL
-     * 在 epd_update() 内部会回退为 EPD_UPDATE_FULL.
-     * 此 API 为兼容性预留, 换用支持 Partial 的面板后自动生效.
+     * 全刷 (0xF7) 已经将画面写入面板并存储为基图。
+     * 局刷前只需把 RAM 平面清零为白色，后续局刷写黑色像素即可显示。
+     * 不触发任何刷新命令，极快完成。
      */
-    ESP_LOGI(TAG, "开始局部刷新 (面板不支持时回退全刷)...");
-    esp_err_t ret = epd_flush_framebuffer(g.epd, EPD_UPDATE_PARTIAL);
+    ESP_LOGI(TAG, "局部刷准备 (清 RAM 白色)...");
+    memset(g.fb, 0xFF, FB_SIZE);
+    esp_err_t ret = epd_write_ram_only(g.epd);
+    if (ret == ESP_OK) {
+        ESP_LOGI(TAG, "局部刷准备完成");
+    } else {
+        ESP_LOGE(TAG, "局部刷准备失败: %d", ret);
+    }
+    return ret;
+}
+
+/* ---- 局部刷新 (窗口 B/W 平面) ---- */
+
+esp_err_t despi_c02_refresh_partial(int x, int y, int w, int h) {
+    if (!g.init) return ESP_ERR_INVALID_STATE;
+
+    /* 边界裁剪 */
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > W) w = W - x;
+    if (y + h > H) h = H - y;
+    if (w <= 0 || h <= 0) return ESP_ERR_INVALID_ARG;
+
+    /* 字节对齐 (SSD16xx 要求 x/w 为 8 的倍数) */
+    uint16_t x_align = ((uint16_t)x / 8) * 8;
+    uint16_t w_align = (((uint16_t)w + ((uint16_t)x - x_align) + 7) / 8) * 8;
+    uint16_t x_byte  = x_align / 8;
+    uint16_t w_bytes = w_align / 8;
+
+    ESP_LOGI(TAG, "局部刷新 (%d,%d %dx%d)...", x_align, y, w_align, h);
+
+    /* 提取窗口 B/W 平面数据 (仅 0x24, 匹配 Good Display EPD_Dis_Part) */
+    uint32_t buf_bytes = (uint32_t)w_bytes * h;
+    uint8_t *buf = malloc(buf_bytes);
+    if (!buf) {
+        ESP_LOGE(TAG, "局部刷新 malloc 失败");
+        return ESP_ERR_NO_MEM;
+    }
+
+    for (int row = 0; row < h; row++) {
+        memcpy(buf + (uint32_t)row * w_bytes,
+               g.fb + (uint32_t)(y + row) * BYTES_PER_ROW + x_byte,
+               w_bytes);
+    }
+
+    esp_err_t ret = epd_update_partial(g.epd, x_align, y, w_align, h, buf);
+    free(buf);
+
     if (ret == ESP_OK) {
         ESP_LOGI(TAG, "局部刷新完成");
     } else {

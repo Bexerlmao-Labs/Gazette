@@ -48,15 +48,23 @@ void despi_c02_clear(void);
 /** 清屏为指定颜色 */
 void despi_c02_clear_color(despi_c02_color_t color);
 
-/** 全屏刷新 (阻塞, ~15-22s) */
+/** 全屏刷新 (阻塞, ~15s) */
 esp_err_t despi_c02_refresh(void);
 
 /**
- * @brief 局部刷新
- * @note  GDEY042Z98 硬件不支持真局部刷新, 内部回退为全屏刷新.
- *        此函数预留 API, 换用支持 Partial 的面板后可无缝启用.
+ * @brief 局部刷新准备 (清 RAM 为白色, 不触发刷新, 极快)
+ * @note  必须在 despi_c02_refresh() 之后调用.
  */
-esp_err_t despi_c02_refresh_partial(void);
+esp_err_t despi_c02_partial_setup(void);
+
+/**
+ * @brief 局部刷新 (仅刷新矩形区域的 B/W 内容)
+ * @param x,y  矩形区域左上角
+ * @param w,h  矩形区域宽高 (x/w 自动对齐到 8 像素)
+ * @note  必须先 despi_c02_refresh() → despi_c02_partial_setup().
+ *        局刷自带供电 (0xDF), 不需要单独建立基图.
+ */
+esp_err_t despi_c02_refresh_partial(int x, int y, int w, int h);
 
 esp_err_t despi_c02_sleep(void);
 void despi_c02_get_resolution(uint16_t *w, uint16_t *h);
