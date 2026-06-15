@@ -13,7 +13,7 @@ void app_main(void)
 
     /* 2. 白底 + 黑字 */
     despi_c02_clear();
-    despi_c02_draw_text(10, 30,  "Hello, E-Paper!");
+    despi_c02_draw_text(10, 30,  "E-Paper!");
     despi_c02_draw_text(10, 60,  "ESP-IDF Component");
     despi_c02_draw_text(10, 90,  "DESPI-C02 Driver");
     despi_c02_draw_text(10, 120, "GDEY042Z98");

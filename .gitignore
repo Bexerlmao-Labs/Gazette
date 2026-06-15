@@ -3,3 +3,5 @@ managed_components/
 .idea/
 *.pyc
 __pycache__/
+.claude/
+CLAUDE.md
