@@ -4380,6 +4380,19 @@ CONFIG_WL_SECTOR_SIZE=4096
 # end of Wear Levelling
 
 #
+# WiFi Service Configuration
+#
+# default:
+CONFIG_WIFI_SERVICE_DEFAULT_SSID="my-wifi"
+# default:
+CONFIG_WIFI_SERVICE_DEFAULT_PASSWORD="12345678"
+# default:
+CONFIG_WIFI_SERVICE_CONNECT_TIMEOUT_MS=15000
+# default:
+CONFIG_WIFI_SERVICE_MAX_RETRY=5
+# end of WiFi Service Configuration
+
+#
 # LVGL configuration
 #
 # default:

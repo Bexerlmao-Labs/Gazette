@@ -1,0 +1,27 @@
+menu "WiFi Service Configuration"
+
+    config WIFI_SERVICE_DEFAULT_SSID
+        string "Default WiFi SSID"
+        default "my-wifi"
+        help
+            Default SSID used when wifi_service_set_credentials() is not called.
+
+    config WIFI_SERVICE_DEFAULT_PASSWORD
+        string "Default WiFi Password"
+        default "12345678"
+        help
+            Default password used when wifi_service_set_credentials() is not called.
+
+    config WIFI_SERVICE_CONNECT_TIMEOUT_MS
+        int "Connect timeout (ms)"
+        default 15000
+        help
+            Max time to wait for IP address after esp_wifi_start().
+
+    config WIFI_SERVICE_MAX_RETRY
+        int "Max reconnect attempts"
+        default 5
+        help
+            Number of retries before reporting failure during initial connect.
+
+endmenu
