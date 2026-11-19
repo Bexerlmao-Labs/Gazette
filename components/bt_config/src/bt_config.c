@@ -1,0 +1,475 @@
+//
+// 蓝牙配网服务(bt_config)实现
+// 协议: 单行 JSON, 详见 docs/bluetooth-communication-protocol.md
+//   请求: {"v":1,"id":42,"cmd":"wifi_set","ssid":"...","pwd":"..."}
+//   响应: {"v":1,"id":42,"cmd":"wifi_set","status":"ok"}
+//   事件: {"v":1,"status":"event","event":"wifi_connected","ip":"...","rssi":-58}
+//
+// 注意: bt_on_receive 回调运行于 NimBLE host 任务上下文,
+//       这里只做 JSON 解析(快); wifi_connect 等耗时操作投递到独立工作任务。
+//
+// 创建于 2026/11/19
+//
+
+#include "../include/bt_config.h"
+
+#include <string.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
+#include "esp_log.h"
+#include "esp_app_desc.h"
+#include "cJSON.h"
+
+#include "bluetooth.h"
+#include "wifi_service.h"
+
+static const char *TAG = "bt_config";
+
+/* ============================ 协议常量 ============================ */
+
+#define BT_CFG_PROTO_VERSION   1
+#define BT_CFG_DEVICE_MODEL    "GDEY042Z98"      /* 屏幕型号(与 despi_c02 面板一致) */
+
+/* 参数长度限制(与 wifi_service / 协议文档一致) */
+#define BT_CFG_MAX_SSID_LEN    32
+#define BT_CFG_MAX_PWD_LEN     64
+
+/* 工作任务 */
+#define BT_CFG_WORK_STACK      4096
+#define BT_CFG_WORK_PRIO       4
+#define BT_CFG_QUEUE_LEN       4
+
+/* 错误码(协议文档 §4, 固定字符串枚举, 只增不改) */
+#define ERR_BAD_JSON     "ERR_BAD_JSON"
+#define ERR_UNKNOWN_CMD  "ERR_UNKNOWN_CMD"
+#define ERR_MISSING_ARG  "ERR_MISSING_ARG"
+#define ERR_INVALID_ARG  "ERR_INVALID_ARG"
+#define ERR_TOO_LONG     "ERR_TOO_LONG"
+#define ERR_NO_CRED      "ERR_NO_CRED"
+#define ERR_NVS          "ERR_NVS"
+#define ERR_WIFI_TIMEOUT "ERR_WIFI_TIMEOUT"
+#define ERR_WIFI_FAIL    "ERR_WIFI_FAIL"
+#define ERR_BUSY         "ERR_BUSY"
+
+/* ============================ 内部状态 ============================ */
+
+/* 需要在工作任务中串行执行的耗时操作 */
+typedef enum {
+    WORK_CMD_CONNECT = 1,        /* wifi_service_connect() (阻塞至拿到 IP 或超时) */
+} work_cmd_t;
+
+static bool s_initialized = false;
+static QueueHandle_t s_work_queue = NULL;
+static volatile bool s_connecting = false;   /* 仅工作任务与分发线程读写, 且只做一次置位 */
+
+/* ==================================================================
+ * 发送辅助
+ * ================================================================== */
+
+/** 将 JSON 对象序列化为单行字符串并通过 NUS TX 发送(失败仅记日志) */
+static void send_json(cJSON *obj)
+{
+    char *str = cJSON_PrintUnformatted(obj);
+    if (str == NULL) {
+        ESP_LOGE(TAG, "cJSON_PrintUnformatted failed");
+        return;
+    }
+    if (strlen(str) > BT_MAX_DATA_LEN) {
+        ESP_LOGE(TAG, "reply too long (%u bytes), dropped", (unsigned)strlen(str));
+    } else {
+        esp_err_t err = bt_send_string(str);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "send failed: %s (对端可能未订阅 TX / 已断开)", esp_err_to_name(err));
+        }
+    }
+    cJSON_free(str);
+}
+
+static void reply_ok(int id, const char *cmd)
+{
+    cJSON *r = cJSON_CreateObject();
+    if (!r) return;
+    cJSON_AddNumberToObject(r, "v", BT_CFG_PROTO_VERSION);
+    if (id > 0) cJSON_AddNumberToObject(r, "id", id);
+    cJSON_AddStringToObject(r, "cmd", cmd);
+    cJSON_AddStringToObject(r, "status", "ok");
+    send_json(r);
+    cJSON_Delete(r);
+}
+
+static void reply_err(int id, const char *cmd, const char *code, const char *msg)
+{
+    cJSON *r = cJSON_CreateObject();
+    if (!r) return;
+    cJSON_AddNumberToObject(r, "v", BT_CFG_PROTO_VERSION);
+    if (id > 0) cJSON_AddNumberToObject(r, "id", id);
+    cJSON_AddStringToObject(r, "cmd", cmd);
+    cJSON_AddStringToObject(r, "status", "err");
+    cJSON_AddStringToObject(r, "code", code);
+    if (msg) cJSON_AddStringToObject(r, "msg", msg);
+    send_json(r);
+    cJSON_Delete(r);
+}
+
+/* ------------------------- 事件上报 ------------------------- */
+
+static void send_event_wifi_connected(void)
+{
+    char ip[16] = { 0 };
+    bool has_ip = (wifi_service_get_ip_str(ip, sizeof(ip)) == ESP_OK);
+    int8_t rssi = wifi_service_get_rssi();
+
+    cJSON *e = cJSON_CreateObject();
+    if (!e) return;
+    cJSON_AddNumberToObject(e, "v", BT_CFG_PROTO_VERSION);
+    cJSON_AddStringToObject(e, "status", "event");
+    cJSON_AddStringToObject(e, "event", "wifi_connected");
+    cJSON_AddStringToObject(e, "ip", has_ip ? ip : "");
+    cJSON_AddNumberToObject(e, "rssi", rssi);
+    send_json(e);
+    cJSON_Delete(e);
+    ESP_LOGI(TAG, "event: wifi_connected ip=%s rssi=%d", ip, rssi);
+}
+
+static void send_event_wifi_failed(const char *code, const char *msg)
+{
+    cJSON *e = cJSON_CreateObject();
+    if (!e) return;
+    cJSON_AddNumberToObject(e, "v", BT_CFG_PROTO_VERSION);
+    cJSON_AddStringToObject(e, "status", "event");
+    cJSON_AddStringToObject(e, "event", "wifi_failed");
+    cJSON_AddStringToObject(e, "code", code);
+    if (msg) cJSON_AddStringToObject(e, "msg", msg);
+    send_json(e);
+    cJSON_Delete(e);
+    ESP_LOGW(TAG, "event: wifi_failed code=%s", code);
+}
+
+static void send_event_wifi_disconnected(void)
+{
+    cJSON *e = cJSON_CreateObject();
+    if (!e) return;
+    cJSON_AddNumberToObject(e, "v", BT_CFG_PROTO_VERSION);
+    cJSON_AddStringToObject(e, "status", "event");
+    cJSON_AddStringToObject(e, "event", "wifi_disconnected");
+    send_json(e);
+    cJSON_Delete(e);
+    ESP_LOGI(TAG, "event: wifi_disconnected");
+}
+
+/* ==================================================================
+ * 工作任务: 串行执行耗时操作
+ * ================================================================== */
+
+static void bt_config_worker_task(void *arg)
+{
+    work_cmd_t cmd;
+    (void)arg;
+
+    for (;;) {
+        if (xQueueReceive(s_work_queue, &cmd, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        switch (cmd) {
+        case WORK_CMD_CONNECT: {
+            esp_err_t err = wifi_service_connect();   /* 阻塞至拿到 IP / 失败 / 超时 */
+            if (err == ESP_OK) {
+                send_event_wifi_connected();
+            } else if (err == ESP_ERR_TIMEOUT) {
+                send_event_wifi_failed(ERR_WIFI_TIMEOUT, "connect timeout");
+            } else {
+                send_event_wifi_failed(ERR_WIFI_FAIL,
+                                       "password wrong or AP not found");
+            }
+            s_connecting = false;
+            break;
+        }
+        default:
+            break;
+        }
+    }
+}
+
+/* ==================================================================
+ * 命令处理
+ * ================================================================== */
+
+static void handle_ping(int id)
+{
+    cJSON *r = cJSON_CreateObject();
+    if (!r) return;
+    cJSON_AddNumberToObject(r, "v", BT_CFG_PROTO_VERSION);
+    if (id > 0) cJSON_AddNumberToObject(r, "id", id);
+    cJSON_AddStringToObject(r, "cmd", "ping");
+    cJSON_AddStringToObject(r, "status", "ok");
+    cJSON_AddStringToObject(r, "msg", "pong");
+    send_json(r);
+    cJSON_Delete(r);
+}
+
+static void handle_info(int id)
+{
+    const esp_app_desc_t *app = esp_app_get_description();
+
+    cJSON *r = cJSON_CreateObject();
+    if (!r) return;
+    cJSON_AddNumberToObject(r, "v", BT_CFG_PROTO_VERSION);
+    if (id > 0) cJSON_AddNumberToObject(r, "id", id);
+    cJSON_AddStringToObject(r, "cmd", "info");
+    cJSON_AddStringToObject(r, "status", "ok");
+    cJSON_AddStringToObject(r, "name", BT_DEVICE_NAME);
+    cJSON_AddNumberToObject(r, "proto", BT_CFG_PROTO_VERSION);
+    cJSON_AddStringToObject(r, "fw", app->version);
+    cJSON_AddStringToObject(r, "model", BT_CFG_DEVICE_MODEL);
+    send_json(r);
+    cJSON_Delete(r);
+}
+
+static void handle_wifi_set(int id, cJSON *root)
+{
+    cJSON *ssid = cJSON_GetObjectItem(root, "ssid");
+    if (!cJSON_IsString(ssid) || ssid->valuestring[0] == '\0') {
+        reply_err(id, "wifi_set", ERR_MISSING_ARG, "ssid required");
+        return;
+    }
+    cJSON *pwd = cJSON_GetObjectItem(root, "pwd");
+    const char *pwd_str = cJSON_IsString(pwd) ? pwd->valuestring : "";
+
+    /* 长度按字节校验(UTF-8) */
+    if (strlen(ssid->valuestring) > BT_CFG_MAX_SSID_LEN ||
+        strlen(pwd_str) > BT_CFG_MAX_PWD_LEN) {
+        reply_err(id, "wifi_set", ERR_INVALID_ARG, "ssid/pwd too long");
+        return;
+    }
+
+    esp_err_t err = wifi_service_set_credentials(ssid->valuestring, pwd_str);
+    if (err == ESP_OK) {
+        reply_ok(id, "wifi_set");          /* 只保存不连接, NVS 已持久化 */
+    } else if (err == ESP_ERR_INVALID_ARG) {
+        reply_err(id, "wifi_set", ERR_INVALID_ARG, "ssid/pwd invalid");
+    } else {
+        reply_err(id, "wifi_set", ERR_NVS, esp_err_to_name(err));
+    }
+}
+
+static void handle_wifi_connect(int id)
+{
+    if (!wifi_service_has_credentials()) {
+        reply_err(id, "wifi_connect", ERR_NO_CRED, "no credentials, send wifi_set first");
+        return;
+    }
+    if (wifi_service_is_connected()) {
+        /* 已在线: 立即回 ok 并补发一次 connected 事件 */
+        reply_ok(id, "wifi_connect");
+        send_event_wifi_connected();
+        return;
+    }
+    if (s_connecting) {
+        reply_err(id, "wifi_connect", ERR_BUSY, "connect in progress");
+        return;
+    }
+
+    s_connecting = true;
+    work_cmd_t cmd = WORK_CMD_CONNECT;
+    if (xQueueSend(s_work_queue, &cmd, 0) != pdTRUE) {
+        s_connecting = false;
+        reply_err(id, "wifi_connect", ERR_BUSY, "work queue full");
+        return;
+    }
+    reply_ok(id, "wifi_connect");          /* 仅表示已开始, 结果由事件上报 */
+}
+
+static void handle_wifi_disconnect(int id)
+{
+    bool was_connected = wifi_service_is_connected();
+    wifi_service_disconnect();             /* 未连接时同样视为成功(幂等) */
+    reply_ok(id, "wifi_disconnect");
+    if (was_connected) {
+        send_event_wifi_disconnected();
+    }
+}
+
+static void handle_wifi_status(int id)
+{
+    bool connected = wifi_service_is_connected();
+    char ip[16] = { 0 };
+    bool has_ip = connected && (wifi_service_get_ip_str(ip, sizeof(ip)) == ESP_OK);
+    const char *ssid = wifi_service_get_ssid();
+
+    cJSON *r = cJSON_CreateObject();
+    if (!r) return;
+    cJSON_AddNumberToObject(r, "v", BT_CFG_PROTO_VERSION);
+    if (id > 0) cJSON_AddNumberToObject(r, "id", id);
+    cJSON_AddStringToObject(r, "cmd", "wifi_status");
+    cJSON_AddStringToObject(r, "status", "ok");
+    cJSON_AddBoolToObject(r, "connected", connected);
+    if (has_ip) {
+        cJSON_AddStringToObject(r, "ip", ip);
+        cJSON_AddNumberToObject(r, "rssi", wifi_service_get_rssi());
+    } else {
+        cJSON_AddNullToObject(r, "ip");
+        cJSON_AddNullToObject(r, "rssi");
+    }
+    if (ssid) {
+        cJSON_AddStringToObject(r, "ssid", ssid);    /* 永不回传 pwd */
+    } else {
+        cJSON_AddNullToObject(r, "ssid");
+    }
+    cJSON_AddBoolToObject(r, "has_cred", wifi_service_has_credentials());
+    send_json(r);
+    cJSON_Delete(r);
+}
+
+static void handle_wifi_reset(int id)
+{
+    bool was_connected = wifi_service_is_connected();
+    if (was_connected) {
+        wifi_service_disconnect();
+    }
+    wifi_service_clear_credentials();      /* 擦除 NVS, RAM 恢复默认 */
+    reply_ok(id, "wifi_reset");
+    if (was_connected) {
+        send_event_wifi_disconnected();
+    }
+}
+
+/** 分发单条已解析的请求 */
+static void dispatch(cJSON *root)
+{
+    int id = 0;
+    cJSON *jid = cJSON_GetObjectItem(root, "id");
+    if (cJSON_IsNumber(jid)) {
+        int v = (int)jid->valuedouble;
+        id = (v > 0 && v <= 65535) ? v : 0;
+    }
+
+    cJSON *jv = cJSON_GetObjectItem(root, "v");
+    if (cJSON_IsNumber(jv) && (int)jv->valuedouble != BT_CFG_PROTO_VERSION) {
+        reply_err(id, "", ERR_INVALID_ARG, "unsupported proto version");
+        return;
+    }
+
+    const char *cmd = cJSON_GetStringValue(cJSON_GetObjectItem(root, "cmd"));
+    if (cmd == NULL) {
+        reply_err(id, "", ERR_BAD_JSON, "missing cmd");
+        return;
+    }
+
+    if      (strcmp(cmd, "ping") == 0)           handle_ping(id);
+    else if (strcmp(cmd, "info") == 0)           handle_info(id);
+    else if (strcmp(cmd, "wifi_set") == 0)       handle_wifi_set(id, root);
+    else if (strcmp(cmd, "wifi_connect") == 0)   handle_wifi_connect(id);
+    else if (strcmp(cmd, "wifi_disconnect") == 0) handle_wifi_disconnect(id);
+    else if (strcmp(cmd, "wifi_status") == 0)    handle_wifi_status(id);
+    else if (strcmp(cmd, "wifi_reset") == 0)     handle_wifi_reset(id);
+    else reply_err(id, cmd, ERR_UNKNOWN_CMD, NULL);
+}
+
+/* ==================================================================
+ * BT 接收钩子(NimBLE host 任务上下文)
+ * ================================================================== */
+
+static void bt_config_on_receive(const char *data, size_t len, void *user_arg)
+{
+    (void)user_arg;
+
+    if (len > BT_MAX_DATA_LEN) {
+        reply_err(0, "", ERR_TOO_LONG, NULL);
+        return;
+    }
+
+    /* 拷贝后按行切分: 容忍结尾 '\n' 以及一条写入携带多条命令 */
+    char buf[BT_MAX_DATA_LEN + 1];
+    memcpy(buf, data, len);
+    buf[len] = '\0';
+
+    char *save = NULL;
+    for (char *line = strtok_r(buf, "\n", &save);
+         line != NULL;
+         line = strtok_r(NULL, "\n", &save)) {
+
+        size_t l = strlen(line);
+        while (l > 0 && (line[l - 1] == '\r' || line[l - 1] == ' ')) {
+            line[--l] = '\0';
+        }
+        if (l == 0) {
+            continue;
+        }
+
+        cJSON *root = cJSON_Parse(line);
+        if (root == NULL) {
+            reply_err(0, "", ERR_BAD_JSON, "invalid json");
+            continue;
+        }
+        dispatch(root);
+        cJSON_Delete(root);
+    }
+}
+
+/* ==================================================================
+ * 公开 API
+ * ================================================================== */
+
+esp_err_t bt_config_init(void)
+{
+    if (s_initialized) {
+        return ESP_OK;
+    }
+
+    /* 1. WiFi 子系统(内部会从 NVS 加载历史配网信息) */
+    esp_err_t err = wifi_service_init();
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    /* 2. 蓝牙协议栈 + NUS 广播 */
+    err = bt_module_init();
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    /* 3. 工作队列 + 任务 */
+    if (s_work_queue == NULL) {
+        s_work_queue = xQueueCreate(BT_CFG_QUEUE_LEN, sizeof(work_cmd_t));
+        if (s_work_queue == NULL) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    static bool task_created = false;
+    if (!task_created) {
+        if (xTaskCreate(bt_config_worker_task, "bt_cfg_work",
+                        BT_CFG_WORK_STACK, NULL, BT_CFG_WORK_PRIO, NULL) != pdPASS) {
+            return ESP_ERR_NO_MEM;
+        }
+        task_created = true;
+    }
+
+    /* 4. 注册接收钩子(JSON 命令解析入口) */
+    err = bt_register_on_receive(bt_config_on_receive, NULL);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    s_initialized = true;
+    ESP_LOGI(TAG, "bt_config ready: proto=v%d, adv as \"%s\", ssid %s",
+             BT_CFG_PROTO_VERSION, BT_DEVICE_NAME,
+             wifi_service_has_credentials() ? "loaded from NVS" : "not configured");
+    return ESP_OK;
+}
+
+esp_err_t bt_config_deinit(void)
+{
+    if (!s_initialized) {
+        return ESP_OK;
+    }
+    bt_module_deinit();
+    s_initialized = false;
+    s_connecting = false;
+    return ESP_OK;
+}
+
+bool bt_config_is_connecting(void)
+{
+    return s_connecting;
+}
