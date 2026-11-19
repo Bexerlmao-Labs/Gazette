@@ -1,0 +1,237 @@
+# 蓝牙通信协议约定（BLE-NUS 配网协议）
+
+> 约定于 2026-11-19。约束固件（`components/bluetooth` + `components/wifi_service`）
+> 与手机 App / 小程序 / 调试工具之间的 BLE 通信格式。
+> ✅ **已实现**（2026-11-19）：命令解析在 `components/bt_config/`，NVS 持久化在 `wifi_service`。
+
+## 0. 快速总结
+
+- 传输层：BLE，Nordic UART Service（NUS），数据以 **UTF-8 字符串** 收发，单条消息 ≤ 512 字节。
+- 消息格式：**单行 JSON**，一条消息 = 一个 JSON 对象（建议以 `\n` 结尾，固件容忍无结尾符）。
+- 配网流程：`wifi_set`（写入账号密码，持久化 NVS）→ `wifi_connect`（连接）→ 收 `wifi_status` 异步事件确认结果。
+
+## 1. 传输层（GATT 层约定）
+
+以下均与 `components/bluetooth/include/bluetooth.h` 中的常量一一对应：
+
+| 项目 | 值 | 说明 |
+|------|-----|------|
+| 广播设备名 | `PaperDisplay` | `BT_DEVICE_NAME` |
+| Service UUID | `6E400001-B5A3-F393-E0A9-E50E24DCCA9E` | NUS，`BT_NUS_SERVICE_UUID` |
+| RX 特征（App → 设备，写） | `6E400002-...` | Write / Write Without Response，`BT_NUS_RX_CHAR_UUID` |
+| TX 特征（设备 → App，Notify） | `6E400003-...` | Notify，需先订阅 CCCD，`BT_NUS_TX_CHAR_UUID` |
+
+规则：
+
+1. **App 必须先订阅 TX 特征（写 CCCD）再发命令**，否则收不到任何回复。
+2. 单次写入数据 ≤ **512 字节**（`BT_MAX_DATA_LEN`），超出部分被截断丢弃并回 `ERR_TOO_LONG`。
+3. 一条命令 = 一次完整 JSON 对象；若 App 分多次写入（长写/分包），固件按 mbuf 链自动拼接，
+   但 **不建议** 依赖分包，尽量在 MTU 内一次写完。
+4. 数据为 UTF-8 文本；WiFi 名称/密码中若含非 ASCII 字符直接用 UTF-8 编码即可，无需转义。
+5. 设备同一时间只维持一个连接；已被占用时新连接会把旧连接挤掉（默认 NimBLE 行为）。
+
+## 2. 消息格式
+
+### 2.1 App → 设备（请求）
+
+```json
+{"v":1, "id":42, "cmd":"<命令名>", ...参数...}
+```
+
+| 字段 | 类型 | 必填 | 说明 |
+|------|------|:----:|------|
+| `v`   | int    | 否 | 协议版本，当前固定 `1`，缺省按 `1` 处理 |
+| `id`  | int    | 否 | 请求序号（1~65535），回复原样带回；用于匹配请求/响应，缺省为 `0` |
+| `cmd` | string | 是 | 命令名，见 §3 |
+| 其余  | —      | —  | 各命令自己的参数字段 |
+
+未知字段一律忽略；未知 `cmd` 回 `ERR_UNKNOWN_CMD`。
+
+### 2.2 设备 → App（响应 + 事件）
+
+**响应**（对应某条请求，带相同 `id`）：
+
+```json
+{"v":1, "id":42, "cmd":"wifi_set", "status":"ok"}
+{"v":1, "id":43, "cmd":"wifi_connect", "status":"err", "code":"ERR_WIFI_FAIL", "msg":"password wrong"}
+```
+
+**事件**（设备主动上报，无 `id`，`status` 恒为 `"event"`）：
+
+```json
+{"v":1, "status":"event", "event":"wifi_connected", "ip":"192.168.1.23", "rssi":-58}
+```
+
+| 字段 | 说明 |
+|------|------|
+| `status` | `"ok"` / `"err"` / `"event"` |
+| `code`   | 仅 `err` 时出现，见 §4 错误码 |
+| `msg`    | 可选的人类可读说明，App 不应解析其内容 |
+
+规则：每条请求 **必有且只有一个** 响应（即使参数非法也回 `err`）；
+事件随时可能出现，App 需按 `status == "event"` 区分。
+
+## 3. 命令定义
+
+### 3.1 `ping` — 连通性测试
+
+```json
+→ {"cmd":"ping"}
+← {"cmd":"ping","status":"ok","msg":"pong"}
+```
+
+### 3.2 `wifi_set` — 配置 WiFi 账号密码 ⭐
+
+```json
+→ {"cmd":"wifi_set", "ssid":"MyHome-WiFi", "pwd":"12345678"}
+← {"cmd":"wifi_set","status":"ok"}
+```
+
+| 参数 | 类型 | 必填 | 限制 |
+|------|------|:----:|------|
+| `ssid` | string | 是 | 1~32 字节（UTF-8），与 `wifi_service_set_credentials` 上限一致 |
+| `pwd`  | string | 是 | 0~64 字节；**开放网络传 `""`**；字段可省略，省略等同 `""` |
+
+行为约定：
+
+1. 合法性校验通过后，先 **写入 NVS 持久化**（namespace `"wifi_cfg"`，键 `"ssid"` / `"pwd"`），再回复 `ok`；
+   NVS 写入失败回 `ERR_NVS`（此时不视为配置成功）。
+2. `wifi_set` **只保存、不连接**；连接由 `wifi_connect` 显式触发（避免 e-paper 场景下被动耗电）。
+3. 重复调用直接覆盖旧配置。
+4. 若设备已连网，收到新的 `wifi_set` 后 **不断开**，新配置下次 `wifi_connect` 时生效。
+   （App 若要立即切换，先发 `wifi_disconnect` 再 `wifi_connect`。）
+
+> ✅ 实现说明：持久化由 `wifi_service_set_credentials()` 直接完成（namespace `"wifi_cfg"`，
+> 键 `"ssid"` / `"pwd"`），`wifi_service_init()` 启动时自动加载历史配置。
+
+### 3.3 `wifi_connect` — 发起连接
+
+```json
+→ {"cmd":"wifi_connect"}
+← {"cmd":"wifi_connect","status":"ok"}      ← 仅表示"已开始连接"
+... (异步，连接结果由事件上报)
+← {"status":"event","event":"wifi_connected","ip":"192.168.1.23","rssi":-58}
+← {"status":"event","event":"wifi_failed","code":"ERR_WIFI_FAIL","msg":"no ap found"}
+```
+
+行为约定：
+
+1. 回复 `ok` 仅表示连接任务已启动，**不代表连上了**；结果以 `wifi_connected` / `wifi_failed` 事件为准。
+2. 若未配置过 ssid（NVN 中无记录），回 `ERR_NO_CRED` 且不启动连接。
+3. 已连接时再次调用：直接回 `ok` 并立即上报一次 `wifi_connected` 事件（含当前 IP/RSSI）。
+4. 事件间隔：连接超时上限 15 秒（`wifi_service_connect` 默认超时），超时上报 `wifi_failed` + `ERR_WIFI_TIMEOUT`。
+
+### 3.4 `wifi_disconnect` — 断开连接
+
+```json
+→ {"cmd":"wifi_disconnect"}
+← {"cmd":"wifi_disconnect","status":"ok"}
+← {"status":"event","event":"wifi_disconnected"}
+```
+
+未连接时调用同样回 `ok`（幂等），但不发事件。
+
+### 3.5 `wifi_status` — 查询当前状态
+
+```json
+→ {"cmd":"wifi_status"}
+← {"cmd":"wifi_status","status":"ok",
+   "connected":true, "ip":"192.168.1.23", "rssi":-58,
+   "ssid":"MyHome-WiFi", "has_cred":true}
+```
+
+| 字段 | 说明 |
+|------|------|
+| `connected` | 是否已拿到 IP |
+| `ip` / `rssi` | 未连接时为 `null` |
+| `ssid` | 当前 NVS 中保存的 ssid；从未配置过为 `null` |
+| `has_cred` | 是否已通过 `wifi_set` 配置过 |
+
+> 安全约定：`wifi_status` **不回传密码**，任何命令都不回传 `pwd`。
+
+### 3.6 `wifi_reset` — 清除已保存的配网信息
+
+```json
+→ {"cmd":"wifi_reset"}
+← {"cmd":"wifi_reset","status":"ok"}
+```
+
+擦除 NVS 中的 `ssid`/`pwd`；若当前在线则先断开。用于换绑路由器/清除隐私数据。
+
+### 3.7 `info` — 查询设备信息（App 判断协议版本用）
+
+```json
+→ {"cmd":"info"}
+← {"cmd":"info","status":"ok",
+   "name":"PaperDisplay","proto":1,
+   "fw":"0.1.0","model":"GDEY042Z98"}
+```
+
+| 字段 | 说明 |
+|------|------|
+| `proto` | 本文档协议版本号，App 据此做兼容判断 |
+| `fw`    | 固件版本字符串（`esp_app_get_description()`） |
+| `model` | 屏幕型号常量 |
+
+### 3.8 预留（暂不实现，App 请勿依赖）
+
+- `wifi_scan` — 扫描周围 AP 列表（e-paper 低功耗场景下收益低，暂缓）。
+- `ota_begin` / `ota_data` / `ota_end` — 蓝牙 OTA 升级，另行文档约定。
+
+## 4. 错误码
+
+固定字符串枚举，只增不改：
+
+| code | 含义 | 典型场景 |
+|------|------|----------|
+| `ERR_BAD_JSON`     | 请求不是合法 JSON | JSON 语法错误 |
+| `ERR_UNKNOWN_CMD`  | 未知命令名 | 命令拼写错误 / 版本不匹配 |
+| `ERR_MISSING_ARG`  | 缺少必填参数 | `wifi_set` 未带 `ssid` |
+| `ERR_INVALID_ARG`  | 参数非法（过长/过短） | ssid > 32 字节 |
+| `ERR_TOO_LONG`     | 消息超长被截断 | > 512 字节 |
+| `ERR_NO_CRED`      | 尚未配置 ssid/pwd | 未 `wifi_set` 就 `wifi_connect` |
+| `ERR_NVS`          | NVS 读写失败 | flash 异常 |
+| `ERR_WIFI_TIMEOUT` | 连接超时 | 密码错误重试后仍未连上 |
+| `ERR_WIFI_FAIL`    | 连接失败（密码错/AP 不存在） | 见 `msg` |
+| `ERR_BUSY`         | 设备忙（如正在刷新 e-paper / 正在连接中） | 稍后重试 |
+
+## 5. 标准配网交互流程
+
+```
+ App                                设备(PaperDisplay)
+  │  1. 扫描 BLE，按名称 "PaperDisplay"     │
+  │     （可再过滤 NUS Service UUID）过滤    │
+  │ ──────────────── 连接 ──────────────→  │
+  │  2. 订阅 TX 特征 (6E400003) 的 Notify   │
+  │  3. {"cmd":"info"}                  →  │
+  │                                     ←  {"cmd":"info",...,"proto":1}
+  │  4. {"cmd":"wifi_set","ssid":"...","pwd":"..."}  →
+  │                                     ←  {"cmd":"wifi_set","status":"ok"}   (已存 NVS)
+  │  5. {"cmd":"wifi_connect"}          →  │
+  │                                     ←  {"cmd":"wifi_connect","status":"ok"}
+  │                                     ←  {"status":"event","event":"wifi_connected","ip":"...","rssi":-60}
+  │  6. 断开 BLE（设备自动恢复广播）          │
+```
+
+失败分支：第 5 步后若收到 `wifi_failed`，App 提示用户重输密码，回到第 4 步。
+
+## 6. 用 nRF Connect 手工调试
+
+1. Connect → 找到 `PaperDisplay`。
+2. 展开 NUS 服务，向 **RX (6E400002)** 写入（选 Text 格式）：
+   `{"cmd":"wifi_set","ssid":"MyWiFi","pwd":"12345678"}`
+3. 点击 **TX (6E400003)** 的三个向下箭头订阅 Notify，即可看到响应与事件。
+
+注意：nRF Connect 默认写入方式为 Write，与协议兼容；建议勾选带 `\n` 结尾无必要，可不加。
+
+## 7. 固件侧实现说明
+
+- 命令解析位于 `components/bt_config/src/bt_config.c`：注册在 `bt_register_on_receive()` 的回调中
+  → 拷贝数据 → 按 `\n` 切行 → cJSON 解析 → 分发处理 → `bt_send_string()` 回复。
+- 回调运行于 NimBLE host 任务上下文，**回调内不阻塞**：
+  `wifi_connect` 投递到独立工作任务 `bt_cfg_work`（队列），先回 `ok` 再异步上报事件。
+- `wifi_connected` / `wifi_failed` / `wifi_disconnected` 事件由工作任务 / 命令处理直接构造发送。
+- BLE 与 WiFi 共存：ESP32-S3 默认开启软件共存（`CONFIG_ESP_COEX_ENABLED`），
+  若后续遇连接不稳，优先增大 BLE 广播/连接间隔。
+- 安全性：BLE 链路默认 "Just Works"（无配对 PIN），密码为明文经空口传输；
+  低风险场景可接受，若需加强后续启用 LE Secure Connections 配对（另行升级协议，`proto` 升 2）。
