@@ -5,3 +5,4 @@ managed_components/
 __pycache__/
 .claude/
 CLAUDE.md
+arduino/
