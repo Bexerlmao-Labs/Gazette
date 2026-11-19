@@ -1,0 +1,6 @@
+# Enable Bluetooth (BLE only, NimBLE host)
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
+# Keep GATT service registration logs concise
+CONFIG_BT_NIMBLE_NVS_PERSIST=y
