@@ -279,7 +279,7 @@ bt_on_stack_sync(void)
 {
     /* 协议栈同步完成后推导地址并开始广播 */
     ble_addr_t addr = { 0 };
-    int rc = ble_hs_id_infer_auto(0, &addr.val);
+    int rc = ble_hs_id_infer_auto(0, addr.val);
     if (rc != 0) {
         ESP_LOGE(TAG, "failed to infer address, rc=%d", rc);
         return;
@@ -485,7 +485,7 @@ bt_send_internal(const uint8_t *data, size_t len)
 
     if (!connected) {
         ESP_LOGW(TAG, "send failed: no connection");
-        status = BLE_HS_ENOCONN;
+        status = BLE_HS_ENOTCONN;
         err = ESP_ERR_INVALID_STATE;
     } else if (!subscribed) {
         ESP_LOGW(TAG, "send failed: peer not subscribed to TX");
