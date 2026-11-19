@@ -6,6 +6,8 @@
  */
 
 #include "despi_c02.h"
+#include "bt_config.h"
+#include "esp_log.h"
 
 /* ---- 一个 32×32 笑脸位图 (示例 2D 像素数据) ---- */
 #define ICON_W  32
@@ -51,6 +53,9 @@ static const uint8_t icon_smile[ICON_H * ICON_W] = {
 
 void app_main(void)
 {
+    /* ---- 0. 蓝牙配网服务 (BLE-NUS + WiFi 子系统, 可用手机 App 配网) ---- */
+    ESP_ERROR_CHECK(bt_config_init());
+
     /* ---- 1. 初始化 ---- */
     despi_c02_init();
     despi_c02_clear();
