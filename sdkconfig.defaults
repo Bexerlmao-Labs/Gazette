@@ -4,3 +4,11 @@ CONFIG_BT_NIMBLE_ENABLED=y
 CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
 # Keep GATT service registration logs concise
 CONFIG_BT_NIMBLE_NVS_PERSIST=y
+
+# LVGL 9.5.0 managed component emits deprecation #warnings that gcc15 treats as
+# errors after a fullclean; keep default warnings non-fatal.
+CONFIG_COMPILER_DISABLE_DEFAULT_ERRORS=y
+
+# WiFi+BLE 固件 > 1MB, 使用自定义分区表 (partitions.csv, factory 1.5MB)
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
