@@ -41,6 +41,37 @@ esp_err_t wifi_service_connect(void);
 /** 断开 WiFi 连接 */
 esp_err_t wifi_service_disconnect(void);
 
+/**
+ * @brief 从 NVS (namespace "wifi_cfg") 加载已保存的配网信息
+ *
+ * 加载成功则覆盖 Kconfig 默认值并置 has_cred 标志。
+ * wifi_service_init() 内部会自动调用，应用一般无需手动调用。
+ * @return true 加载到已保存的配置；false 无记录或读取失败
+ */
+bool wifi_service_load_credentials(void);
+
+/**
+ * @brief 是否已配置过 WiFi 账号密码
+ *
+ * 通过 wifi_service_set_credentials() 配置过、或 NVS 中存在历史记录时为 true。
+ */
+bool wifi_service_has_credentials(void);
+
+/**
+ * @brief 当前配置的 ssid 字符串
+ * @return 未配置过(wifi_service_has_credentials() == false)返回 NULL，
+ *         否则返回内部缓冲区指针(勿释放/勿修改)
+ */
+const char *wifi_service_get_ssid(void);
+
+/**
+ * @brief 清除已保存的配网信息
+ *
+ * 擦除 NVS 中 "wifi_cfg" 的 ssid/pwd，RAM 中恢复为 Kconfig 默认值，
+ * has_cred 标志复位。不影响当前连接状态。
+ */
+esp_err_t wifi_service_clear_credentials(void);
+
 /** 是否已连接（已拿到 IP） */
 bool wifi_service_is_connected(void);
 
