@@ -15,6 +15,7 @@
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
 #include "host/ble_hs.h"
+#include "host/ble_sm.h"
 #include "host/ble_att.h"
 #include "host/util/util.h"
 #include "services/gap/ble_svc_gap.h"
@@ -254,6 +255,22 @@ bt_gap_event_cb(struct ble_gap_event *event, void *arg)
         ESP_LOGI(TAG, "MTU updated: %u", event->mtu.value);
         return 0;
 
+    case BLE_GAP_EVENT_ENC_CHANGE:
+        /* 系统级配对后 Windows 会请求加密; 记录结果便于排查 */
+        ESP_LOGI(TAG, "encryption change, conn=%u status=%d",
+                 event->enc_change.conn_handle, event->enc_change.status);
+        return 0;
+
+    case BLE_GAP_EVENT_REPEAT_PAIRING: {
+        /* 同一设备重复配对(密钥不匹配): 删除旧绑定并重试 */
+        struct ble_gap_conn_desc desc;
+        if (ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) == 0) {
+            ESP_LOGW(TAG, "repeat pairing, dropping old bond for peer");
+            ble_store_util_delete_peer(&desc.peer_id_addr);
+        }
+        return BLE_GAP_REPEAT_PAIRING_RETRY;
+    }
+
     case BLE_GAP_EVENT_SUBSCRIBE: {
         if (event->subscribe.attr_handle == nus_tx_chr_handle) {
             s_bt.tx_subscribed = (event->subscribe.cur_notify != 0);
@@ -341,6 +358,16 @@ esp_err_t bt_module_init(void)
 
     ble_hs_cfg.sync_cb  = bt_on_stack_sync;
     ble_hs_cfg.reset_cb = bt_on_stack_reset;
+
+    /* 安全配置: 支持 Just Works 配对/绑定(系统级配对可用, 不强制加密)。
+     * 不配置的话 Windows 系统配对会在建连后因无法加密主动断开(reason=0x213),
+     * 导致 Web Bluetooth 永远连不上。 */
+    ble_hs_cfg.sm_bonding = 1;
+    ble_hs_cfg.sm_mitm    = 0;   /* Just Works, 无 MITM 保护 */
+    ble_hs_cfg.sm_sc      = 1;   /* LE Secure Connections */
+    ble_hs_cfg.sm_io_cap  = BLE_SM_IO_CAP_NO_IO;
+    ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
+    /* 绑定密钥持久化到 NVS 由协议栈内部完成(IDF 6 已自动调用 store 初始化) */
 
     /* GAP / GATT 服务注册 */
     ble_svc_gap_init();
