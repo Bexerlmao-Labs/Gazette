@@ -52,8 +52,11 @@ const BLE_CHAR_RX = '6e400002-b5a3-f393-e0a9-e50e24dcca9e'
 /** TX 特征：开发板 → 网页（notify） */
 const BLE_CHAR_TX = '6e400003-b5a3-f393-e0a9-e50e24dcca9e'
 
-const BLE_CHUNK = 100
+const BLE_CHUNK = 480   /* MTU 512 - 3 字节 ATT 头, 尽量减少包数 */
 const BLE_CHUNK_DELAY = 15
+
+/** 固件暂不提供 SN, 暂用固定 SN 注册云端 */
+const FIXED_DEVICE_SN = 'GAZETTE0001'
 
 function clamp(v: number, min: number, max: number) {
   return Math.min(max, Math.max(min, v))
@@ -613,25 +616,13 @@ export const useDisplayStore = defineStore('display', () => {
 
   /** 蓝牙连接成功后自动向云端注册设备；SN 已存在时降级为离线模式 */
   async function registerCloudDevice() {
-    // 给固件一点时间回复 SIZE / SN，超时则用当前画布尺寸
-    await waitFor(() => ble.sizeReceived && !!ble.sn, 2500)
-
-    let sn = ble.sn
-    if (!sn) {
-      sn =
-        'PI' +
-        (ble.deviceName || 'ESP32')
-          .toUpperCase()
-          .replace(/[^A-Z0-9]/g, '')
-          .slice(0, 8)
-          .padEnd(8, 'X')
-      log(`> 固件未回复 SN，使用生成的 ${sn}`)
-      ble.sn = sn
-    }
+    // 固件暂不回复 SN: 直接使用固定 SN 注册
+    ble.sn = FIXED_DEVICE_SN
+    log(`> 使用固定 SN ${ble.sn}`)
 
     try {
       await registerDevice({
-        sn,
+        sn: ble.sn,
         name: ble.deviceName || '蓝牙墨水屏',
         width: width.value,
         height: height.value,
@@ -642,12 +633,8 @@ export const useDisplayStore = defineStore('display', () => {
     } catch (e) {
       ble.cloudMode = 'offline'
       const msg = e instanceof Error ? e.message : String(e)
-      log(`! 云端注册失败 ${msg}`)
-      if (msg.includes('已') || msg.includes('SN')) {
-        notify('SN 已存在于云端，本机仅可使用离线模式（蓝牙推送）')
-      } else {
-        notify('云端注册失败，当前仅可使用离线模式（蓝牙推送）')
-      }
+      log(`! 云端注册失败 ${msg}（不影响蓝牙推送与配网）`)
+      notify('云端注册失败，当前仅可使用离线模式（蓝牙推送）')
     }
   }
 
