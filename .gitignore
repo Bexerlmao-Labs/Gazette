@@ -32,3 +32,14 @@ build/
 ### VS Code ###
 .vscode/
 tools/out/
+
+### ESP-IDF firmware (gazette/) ###
+gazette/managed_components/
+gazette/dependencies.lock
+gazette/sdkconfig.old
+gazette/.uploads/
+*.pyc
+__pycache__/
+.claude/
+gazette/CLAUDE.md
+gazette/arduino/
