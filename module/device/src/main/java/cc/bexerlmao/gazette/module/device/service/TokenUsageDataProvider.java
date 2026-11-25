@@ -11,6 +11,8 @@ import java.util.Map;
 /**
  * Token 用量数据源实现：把 GLM / DeepSeek 的用量数据集并入变量集合，
  * 与其他 DeviceDataProvider（weather/sensor 等）的输出合并。
+ *
+ * GLM 与 DeepSeek 完全分开两个命名空间（glm.* / deepseek.*），无融合 ai.*。
  */
 @Component
 @Primary

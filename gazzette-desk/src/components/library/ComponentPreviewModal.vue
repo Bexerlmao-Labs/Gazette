@@ -5,8 +5,8 @@ import PixelIcon from '@/components/PixelIcon.vue'
 import { useDisplayStore } from '@/stores/display'
 import { useTokenUsageStore, type TokenProvider } from '@/stores/token-usage'
 
-/** 组件依赖的数据源标识：glm / deepseek / ai（融合，两家都要） */
-type ProviderId = TokenProvider | 'ai'
+/** 组件依赖的数据源标识：glm / deepseek（两家完全分开，无融合） */
+type ProviderId = TokenProvider
 import { ensureFontLoaded } from './font'
 import { placeComponent, renderToCells, textContentSize, type LibComponent } from './library'
 
@@ -31,7 +31,7 @@ const isPie = computed(() => editable.kind === 'pie')
 
 /* AI 用量组件：检查数据源是否已配置；未配置引导去「数据源设置」 */
 const isTokenComp = computed(() => !!editable.needsApiKey)
-const provider = computed<ProviderId>(() => (editable.attrs.provider as ProviderId) || 'ai')
+const provider = computed<ProviderId>(() => (editable.attrs.provider as ProviderId) || 'glm')
 const providerReady = computed(() => tokenStore.isReady(provider.value))
 
 function openDataSource() {
@@ -63,13 +63,16 @@ function draw() {
 
   ctx.fillStyle = store.bgColor
   ctx.fillRect(0, 0, canvas.width, canvas.height)
-  ctx.fillStyle = store.darkestColor.hex
 
   const gap = s >= 6 ? 1 : 0
   const cells = pattern.value
+  const ink = store.darkestColor.hex
+  const red = store.palette.find((c) => c.name === '红')?.hex ?? '#e4574c'
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
-      if (cells[y * w + x] !== '#') continue
+      const ch = cells[y * w + x]
+      if (ch !== '#' && ch !== 'R') continue
+      ctx.fillStyle = ch === 'R' ? red : ink
       ctx.fillRect(x * s + gap, y * s + gap, s - gap * 2, s - gap * 2)
     }
   }
@@ -178,7 +181,7 @@ watch(
       <!-- AI 用量组件：按需引导配置数据源 -->
       <div v-if="isTokenComp" class="field">
         <div v-if="!providerReady" class="token-warn">
-          ⚠️ 尚未配置所需数据源（{{ provider === 'ai' ? 'GLM + DeepSeek' : tokenStore.providerLabel(provider) }}），
+          ⚠️ 尚未配置所需数据源（{{ tokenStore.providerLabel(provider) }}），
           设备端将无法获取真实用量。
         </div>
         <div v-else class="token-ok">✓ 数据源已配置，设备端将拉取真实用量（画布展示虚拟示例）</div>

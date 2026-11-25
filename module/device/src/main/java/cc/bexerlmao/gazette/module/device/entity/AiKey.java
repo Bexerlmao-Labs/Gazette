@@ -7,14 +7,22 @@ import lombok.Data;
 
 import java.time.LocalDateTime;
 
-/** 外部数据源凭证（GLM / DeepSeek），见 t_data_source。敏感字段 AES 加密存储。 */
+/**
+ * AI Key/凭据（GLM / DeepSeek），见 t_ai_key —— 每个 Key/凭据分开一行存储。
+ * 敏感字段 AES 加密存储。停用（enabled=false）后不参与用量拉取与 AI 代理。
+ */
 @Data
-@TableName("t_data_source")
-public class DataSource {
+@TableName("t_ai_key")
+public class AiKey {
 
-    /** 数据源命名空间：glm / deepseek */
-    @TableId(type = IdType.INPUT)
+    @TableId(type = IdType.AUTO)
+    private Long id;
+
+    /** 所属平台：glm / deepseek */
     private String provider;
+
+    /** 备注名（如"主账号"；平台各 Key 用量饼图的标签） */
+    private String label;
 
     /** API Key（AES 加密存储） */
     private String apiKey;
@@ -30,6 +38,11 @@ public class DataSource {
 
     /** 平台登录态 Cookie（AES 加密存储） */
     private String cookieEnc;
+
+    /** 停用后不参与用量拉取与 AI 代理 */
+    private Boolean enabled;
+
+    private LocalDateTime createdAt;
 
     private LocalDateTime updatedAt;
 }

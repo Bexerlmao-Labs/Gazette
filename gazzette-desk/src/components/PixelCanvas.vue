@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useDisplayStore } from '@/stores/display'
-import { getLibComponent, placeComponent, placedPattern, textContentSize, type PlacedComponent } from '@/components/library/library'
+import { chartDesignSize, getLibComponent, placeComponent, placedPattern, textContentSize, type PlacedComponent } from '@/components/library/library'
 
 const store = useDisplayStore()
 
@@ -137,12 +137,14 @@ function drawPlaced() {
   if (!ctx) return
   const gap = cell >= 5 ? 1 : 0
   const ink = store.darkestColor.hex
+  const red = store.palette.find((c) => c.name === '红')?.hex ?? '#e4574c'
   for (const pc of store.placedComponents) {
     const pattern = placedPattern(pc)
-    ctx.fillStyle = ink
     for (let y = 0; y < pc.h; y++) {
       for (let x = 0; x < pc.w; x++) {
-        if (pattern[y * pc.w + x] !== '#') continue
+        const ch = pattern[y * pc.w + x]
+        if (ch !== '#' && ch !== 'R') continue
+        ctx.fillStyle = ch === 'R' ? red : ink
         ctx.fillRect((pc.x + x) * cell + gap, (pc.y + y) * cell + gap, cell - gap * 2, cell - gap * 2)
       }
     }
@@ -414,6 +416,16 @@ function processMove() {
           pc.w = Math.min(size.w * s + 2, store.width - pc.x)
           pc.h = Math.min(size.h * s + 2, store.height - pc.y)
         }
+      } else if (pc.comp.kind === 'chart') {
+        // 图表：按 1x 设计稿整数倍缩放（与文本一致的限制），不低于 1x
+        const d = chartDesignSize(pc.comp)
+        const sw = (resizeState.origW + point.x - resizeState.startPX) / d.w
+        const sh = (resizeState.origH + point.y - resizeState.startPY) / d.h
+        const s = Math.max(1, Math.floor(Math.min(sw, sh)))
+        store.updatePlaced(pc.uid, {
+          w: Math.min(d.w * s, store.width - pc.x),
+          h: Math.min(d.h * s, store.height - pc.y),
+        })
       } else {
         const nw = Math.max(4, Math.min(resizeState.origW + point.x - resizeState.startPX, store.width - pc.x))
         const nh = Math.max(2, Math.min(resizeState.origH + point.y - resizeState.startPY, store.height - pc.y))

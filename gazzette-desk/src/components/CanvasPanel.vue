@@ -2,12 +2,12 @@
 import { computed, ref, watch } from 'vue'
 import PixelIcon from '@/components/PixelIcon.vue'
 import PixelCanvas from '@/components/PixelCanvas.vue'
-import { fitPlacedText } from '@/components/library/library'
+import { fitPlacedChart, fitPlacedText } from '@/components/library/library'
 import { useDisplayStore } from '@/stores/display'
 import { useTokenUsageStore, type TokenProvider } from '@/stores/token-usage'
 
-/** 组件依赖的数据源标识：glm / deepseek / ai（融合，两家都要） */
-type ProviderId = TokenProvider | 'ai'
+/** 组件依赖的数据源标识：glm / deepseek（两家完全分开，无融合） */
+type ProviderId = TokenProvider
 
 const store = useDisplayStore()
 const tokenStore = useTokenUsageStore()
@@ -46,7 +46,7 @@ const TEXT_PLACEHOLDER: Record<string, string> = {
 
 /** AI 用量组件：未配置数据源时显示去配置入口 */
 const tokenProvider = computed<ProviderId>(
-  () => (selectedPlaced.value?.comp.attrs.provider as ProviderId) || 'ai',
+  () => (selectedPlaced.value?.comp.attrs.provider as ProviderId) || 'glm',
 )
 const isTokenComp = computed(() => !!selectedPlaced.value?.comp.needsApiKey)
 const providerReady = computed(() => tokenStore.isReady(tokenProvider.value))
@@ -56,9 +56,31 @@ function openDataSource() {
   store.openModal('datasource')
 }
 
-/** 文本/时间内容变长时自动扩大组件框，避免点阵被降采样发糊 */
+/** 文本/时间内容变长时自动扩大组件框，避免点阵被降采样发糊；
+ *  图表标题变化时同理（保证 1x 设计稿放得下） */
 function fitSelected() {
-  if (selectedPlaced.value) fitPlacedText(selectedPlaced.value)
+  if (selectedPlaced.value) {
+    fitPlacedText(selectedPlaced.value)
+    fitPlacedChart(selectedPlaced.value)
+  }
+}
+
+/** 图表/饼图：序列颜色可配置（黑/红），预留后续扩展更多色 */
+const hasColorField = computed(
+  () =>
+    (selectedPlaced.value?.comp.kind === 'chart' || selectedPlaced.value?.comp.kind === 'pie') &&
+    !!selectedPlaced.value,
+)
+const chartColor = computed(() =>
+  selectedPlaced.value?.comp.attrs.color === 'red' ? 'red' : 'black',
+)
+
+function setChartColor(color: 'black' | 'red') {
+  const pc = selectedPlaced.value
+  if (!pc) return
+  store.updatePlaced(pc.uid, {
+    comp: { ...pc.comp, attrs: { ...pc.comp.attrs, color } },
+  })
 }
 
 function removeSelected() {
@@ -97,7 +119,7 @@ function removeSelected() {
       <button
         v-if="isTokenComp && !providerReady"
         class="btn btn--sm btn--warn"
-        :title="`配置 ${tokenProvider === 'ai' ? 'GLM + DeepSeek' : tokenStore.providerLabel(tokenProvider)} 数据源`"
+        :title="`配置 ${tokenStore.providerLabel(tokenProvider)} 数据源`"
         @click="openDataSource"
       >
         <PixelIcon name="code" :size="12" />
@@ -105,6 +127,25 @@ function removeSelected() {
       </button>
       <button class="btn btn--ghost btn--sm" @click="removeSelected">
         <PixelIcon name="trash" :size="12" />
+      </button>
+    </div>
+
+    <!-- 图表/饼图：序列颜色选择（黑/红，预留扩展位） -->
+    <div v-if="selectedPlaced && hasColorField" class="placed-editor placed-editor--colors">
+      <span class="placed-editor__name">序列颜色</span>
+      <button
+        class="chip"
+        :class="{ active: chartColor === 'black' }"
+        @click="setChartColor('black')"
+      >
+        ■ 黑
+      </button>
+      <button
+        class="chip chip--red"
+        :class="{ active: chartColor === 'red' }"
+        @click="setChartColor('red')"
+      >
+        ■ 红
       </button>
     </div>
 
@@ -153,6 +194,39 @@ function removeSelected() {
   flex: 1;
   min-width: 0;
   height: 28px;
+}
+
+.placed-editor--colors {
+  border-bottom: none;
+  padding-top: 6px;
+  padding-bottom: 6px;
+}
+
+.chip {
+  flex: none;
+  padding: 5px 10px;
+  border: 1px solid var(--ink);
+  background: var(--paper);
+  color: var(--ink-2);
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  cursor: pointer;
+}
+
+.chip.active {
+  background: var(--ink);
+  color: var(--paper);
+}
+
+.chip--red {
+  color: #e4574c;
+  border-color: #e4574c;
+}
+
+.chip--red.active {
+  background: #e4574c;
+  color: var(--paper);
 }
 
 .placed-editor__input--short {

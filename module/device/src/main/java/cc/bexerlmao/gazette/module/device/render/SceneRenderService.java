@@ -331,11 +331,17 @@ public class SceneRenderService {
     /**
      * 图表（折线/柱状）。序列数据点来自数据集数组：
      * chart x,y,w,h type=line series=a,b [title=] [x-label=] [y-label=] [x-ticks=变量]
-     *   [y-min=] [y-max=] [legend=1] [points=24]
+     *   [y-min=] [y-max=] [legend=1] [points=24] [color=black/red]
      *
-     * - title/x-label/y-label 支持 {变量}；标题顶部居中，x-label 在底部（无刻度时）
-     * - x-ticks 指向数据集字符串数组变量，作为横轴刻度（最多取 4 个均匀标注）
-     * - points=N 时按 N 个槽位布局：数据不足 N 时左对齐、右侧留白（空缺月份等场景）
+     * 版式（1bpp 友好，去外框，无面积填充）：
+     * - 无外框；顶部一行：标题居左（粗体），右侧紧凑 y-max（可带 y-label，如 "tokens 12.3k"）；
+     * - 绘图区：水平虚线网格（50%，高度足够时加 25%/75%）+ 底部实线基线；
+     * - 折线：1px 折线 + 2x2 数据点方块，序列颜色可配（color=red 时画红色，
+     *   设备位图未启用红色通道时自动落回黑色）；
+     * - 底部一行：x-ticks 刻度（最多 4 个均匀取样）或 x-label；右端为 y-min；
+     * - 文字放不下时自动降级：太窄去标题、太矮去底部文字，最小只保留图形；
+     * - points=N 时按 N 个槽位布局：数据不足 N 时左对齐、右侧留白（空缺月份等场景）；
+     * - title/x-label/y-label 支持 {变量}。
      */
     private void drawChart(Graphics2D g, DslElement el, Map<String, Object> data) {
         if (el.getW() == null || el.getH() == null) {
@@ -384,46 +390,83 @@ public class SceneRenderService {
         g.setColor(BLACK);
         g.setStroke(new BasicStroke(1));
 
-        // 文字区域：标题（顶部）/ 横轴刻度与标签（底部）
         Font small = new Font("SansSerif", Font.PLAIN, 10);
         Font titleFont = new Font("SansSerif", Font.BOLD, 12);
         String title = resolveText(el.attr("title"), data);
         String xLabel = resolveText(el.attr("x-label"), data);
         String yLabel = resolveText(el.attr("y-label"), data);
         String[] xTicks = readLabels(data, el.attr("x-ticks"));
-        int topBand = title != null ? 16 : 0;
-        int bottomBand = xTicks.length > 0 || xLabel != null ? 13 : 0;
 
-        g.drawRect(x, y, w, h); // 外框
-        int plotTop = y + 1 + topBand;
-        int plotBottom = y + h - 1 - bottomBand;
-        int plotH = Math.max(2, plotBottom - plotTop);
-        int plotW = w - 2;
-
-        if (title != null) { // 标题：顶部居中
+        // 标题太宽放不下时去标题（避免压缩变形）
+        if (title != null) {
             g.setFont(titleFont);
-            FontMetrics fm = g.getFontMetrics();
-            g.drawString(title, x + Math.max(0, (w - fm.stringWidth(title)) / 2), y + topBand - 4);
+            if (g.getFontMetrics().stringWidth(title) > w) {
+                title = null;
+            }
         }
-        if (yLabel != null) { // 纵轴含义：绘图区左上角
-            g.setFont(small);
-            g.drawString(yLabel, x + 3, plotTop + 10);
+        // 顶部一行：标题（左，粗体）+ y-label 与 y-max（右，紧凑）
+        int topBand = title != null ? 15 : (yLabel != null ? 14 : 11);
+        // 底部一行：刻度/轴标签 + 右端 y-min
+        int bottomBand = (xTicks.length > 0 || xLabel != null) ? 12 : 11;
+        // 太矮时降级：先去底部文字，再必要时去顶部（最小只保留图形）
+        if (h - topBand - bottomBand < 8) {
+            xTicks = new String[0];
+            xLabel = null;
+            bottomBand = 11;
+            if (h - topBand - bottomBand < 8) {
+                title = null;
+                yLabel = null;
+                topBand = 0;
+                bottomBand = 0;
+            }
         }
+
+        int plotTop = y + topBand;
+        int plotBottom = y + h - 2 - bottomBand; // 基线画在这里
+        int plotH = Math.max(3, plotBottom - plotTop);
+        int plotW = w;
+
+        // 顶部文字
+        g.setFont(title != null ? titleFont : small);
+        FontMetrics topFm = g.getFontMetrics();
+        if (title != null) {
+            g.drawString(title, x, y + topFm.getAscent());
+        }
+        g.setFont(small);
+        FontMetrics sfm = g.getFontMetrics();
+        String rightLabel = (yLabel != null ? yLabel + " " : "") + compact(yMax);
+        g.drawString(rightLabel, x + w - sfm.stringWidth(rightLabel), y + sfm.getAscent() + 1);
+
+        // 水平虚线网格：50%；绘图区足够高时再加 25%/75%
+        for (double f : (plotH >= 28 ? new double[]{0.25, 0.5, 0.75} : new double[]{0.5})) {
+            int gy = plotTop + (int) Math.round(plotH * f);
+            for (int px = x; px < x + plotW; px += 2) {
+                g.fillRect(px, gy, 1, 1);
+            }
+        }
+        // 底部实线基线
+        g.fillRect(x, plotBottom, plotW, 1);
 
         int count = series.values().iterator().next().length;
         // points=N 槽位布局：数据不足时左对齐、右侧留白
         int slots = points > 0 ? Math.max(points, count) : count;
         int[] xs = new int[count];
         for (int i = 0; i < count; i++) {
-            xs[i] = slots <= 1 ? x + 1 : x + 1 + Math.round(i * (float) (plotW - 1) / (slots - 1));
+            xs[i] = slots <= 1 ? x + 1 : x + 1 + Math.round(i * (float) (plotW - 2) / (slots - 1));
         }
-        int[] ys = new int[count];
+
+        // 序列颜色可配：color=red 时画红色（设备未启用红色通道时量化自动落回黑色）
+        Color seriesColor = "red".equalsIgnoreCase(el.attr("color", "black"))
+                ? new Color(0xD03A3A)
+                : BLACK;
         for (Map.Entry<String, double[]> se : series.entrySet()) {
             double[] values = se.getValue();
+            int[] ys = new int[count];
             for (int i = 0; i < values.length; i++) {
                 ys[i] = plotTop + (int) Math.round((yMax - values[i]) / (yMax - yMin) * (plotH - 1));
             }
             if ("bar".equals(type)) {
+                g.setColor(seriesColor);
                 int barW = Math.max(1, plotW / Math.max(slots, 1) - 1);
                 for (int i = 0; i < values.length; i++) {
                     int bx = slots == 1 ? x + 1 : x + 1 + i * plotW / slots;
@@ -431,24 +474,19 @@ public class SceneRenderService {
                     g.fillRect(bx, ys[i], barW, Math.max(bh, 0));
                 }
             } else {
-                for (int i = 1; i < values.length; i++) {
+                g.setColor(seriesColor);
+                for (int i = 1; i < count; i++) {
                     g.drawLine(xs[i - 1], ys[i - 1], xs[i], ys[i]);
                 }
-                for (int i = 0; i < values.length; i++) { // 数据点
+                for (int i = 0; i < count; i++) { // 数据点：2x2 方块
                     g.fillRect(xs[i] - 1, ys[i] - 1, 2, 2);
                 }
             }
         }
 
-        // 纵轴刻度：右上 y-max、右下 y-min（紧凑数字）
+        // 底部一行：优先刻度标签（均匀取样），否则轴含义居左；右端固定 y-min
         g.setFont(small);
-        FontMetrics sfm = g.getFontMetrics();
-        String yMaxS = compact(yMax);
-        String yMinS = compact(yMin);
-        g.drawString(yMaxS, x + w - 2 - sfm.stringWidth(yMaxS), plotTop + sfm.getAscent() + 1);
-        g.drawString(yMinS, x + w - 2 - sfm.stringWidth(yMinS), plotBottom - 2);
-
-        // 横轴：优先刻度标签（均匀取样），否则显示轴含义
+        g.setColor(BLACK);
         if (xTicks.length > 0) {
             int ticks = Math.min(4, xTicks.length);
             for (int t = 0; t < ticks; t++) {
@@ -457,12 +495,14 @@ public class SceneRenderService {
                     continue;
                 }
                 String label = xTicks[idx];
-                int lx = Math.max(x + 1, Math.min(xs[idx] - sfm.stringWidth(label) / 2, x + w - sfm.stringWidth(label) - 1));
-                g.drawString(label, lx, y + h - 3);
+                int lx = Math.max(x, Math.min(xs[idx] - sfm.stringWidth(label) / 2, x + w - sfm.stringWidth(label)));
+                g.drawString(label, lx, y + h - 2);
             }
         } else if (xLabel != null) {
-            g.drawString(xLabel, x + w - 2 - sfm.stringWidth(xLabel), y + h - 3);
+            g.drawString(xLabel, x, y + h - 2);
         }
+        String yMinS = compact(yMin);
+        g.drawString(yMinS, x + w - sfm.stringWidth(yMinS), y + h - 2);
 
         if ("1".equals(el.attr("legend", "0"))) {
             g.setFont(new Font("SansSerif", Font.PLAIN, 10));
@@ -501,6 +541,7 @@ public class SceneRenderService {
         int r = Math.max(2, Math.min(el.getW(), el.getH()) / 2 - 1);
         g.setColor(BLACK);
         g.drawOval(cx - r, cy - r, r * 2, r * 2);
+        Color pieFill = "red".equalsIgnoreCase(el.attr("color", "black")) ? new Color(0xD03A3A) : BLACK;
         if (total <= 0 || values.isEmpty()) {
             // 空缺/全零：外圈 + 提示，而不是整块消失
             g.setFont(new Font("SansSerif", Font.PLAIN, 10));
@@ -517,8 +558,10 @@ public class SceneRenderService {
             int startDeg = (int) Math.round(angle);
             int sweepDeg = (int) Math.round(sweep);
             if (sweepDeg >= 3) {
-                // 留间隔区分扇区
+                // 留间隔区分扇区；填充颜色可配（color=red）
+                g.setColor(pieFill);
                 g.fillArc(cx - r, cy - r, r * 2, r * 2, startDeg + 1, sweepDeg - 2);
+                g.setColor(BLACK);
             }
             double pct = v / total;
             if (pct >= 0.12) { // 大扇区标注百分比

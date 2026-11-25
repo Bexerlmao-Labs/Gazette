@@ -261,37 +261,82 @@ function drawComponent(ctx: CanvasRenderingContext2D, comp: LibComponent) {
       break
     }
     case 'chart': {
-      // 虚拟样例（云端按数据集真实渲染）：可编辑标题占顶部，坐标轴 + 样例曲线
-      const title = comp.attrs.title
-      let top = 0
-      if (title) {
-        top = Math.max(6, Math.round(h * 0.3))
-        drawText(title, 0, 0, w, top)
-        ctx.fillRect(0, top - 1, w, 1) // 标题分隔线
+      // 虚拟样例（云端按数据集真实渲染，同一版式）：无外框，标题居左 + y-max 右上，
+      // 虚线网格 + 实线基线；无面积填充；线条颜色可配（attrs.color = black/red）。
+      // 文字按 1x 点阵排布，放不下自动降级（去标题→去刻度→纯图形），
+      // 整体按 1x 设计稿的整数倍 s 放大（与文本组件相同的缩放限制），任何尺寸不发糊。
+      const ink = comp.attrs.color === 'red' ? '#e4574c' : '#000000'
+      const d = chartDesignSize(comp)
+      const s = Math.floor(Math.min(w / d.w, h / d.h))
+      const degrade = s < 1 // 框比 1x 设计稿还小：只保留图形，不画文字
+
+      const titleBuf = !degrade && comp.attrs.title ? textToBuffer(String(comp.attrs.title)) : null
+      const ymaxBuf = degrade ? null : textToBuffer('12.5k')
+      const bottomTexts = degrade
+        ? []
+        : comp.attrs['x-ticks']
+          ? ['1月', '6月', '12月']
+          : comp.attrs['x-label']
+            ? [String(comp.attrs['x-label'])]
+            : []
+      const bottomBufs = bottomTexts.map((t) => textToBuffer(t))
+
+      const topBand = titleBuf || ymaxBuf ? Math.max(titleBuf?.height ?? 0, ymaxBuf?.height ?? 0) * s : 0
+      const bottomBand = bottomBufs.length ? Math.max(...bottomBufs.map((b) => b.height)) * s : 0
+      const plotTop = topBand + 1
+      const plotBottom = h - 1 - bottomBand
+      const plotH = plotBottom - plotTop
+      if (plotH < 3) break
+
+      // 顶部：标题居左 + y-max 右上（区域按 s 倍给足，点阵按能容纳的整数倍渲染）
+      const ymaxW = ymaxBuf?.width ?? 0
+      if (titleBuf) drawText(String(comp.attrs.title), 0, 0, Math.max(20, w - ymaxW * s - 4), topBand)
+      if (ymaxBuf) drawText('12.5k', Math.max(0, w - ymaxW * s), 0, Math.max(ymaxW * s, 12), topBand)
+
+      // 水平虚线网格：25%/50%/75%，折线起伏更易读
+      const fr = plotH >= 16 ? [0.25, 0.5, 0.75] : [0.5]
+      for (const f of fr) {
+        const gy = plotTop + Math.round(plotH * f)
+        for (let px = 0; px < w; px += 2) ctx.fillRect(px, gy, 1, 1)
       }
-      const py0 = top + 1
-      const ph = h - top - 2
-      if (ph < 3) break
-      // 坐标轴：左轴 + 底轴
-      ctx.fillRect(0, py0, 1, ph)
-      ctx.fillRect(0, py0 + ph - 1, w, 1)
+      // 底部实线基线
+      ctx.fillRect(0, plotBottom, w, 1)
+
       const series = [3, 5, 4, 7, 6, 9, 8, 11, 10, 13]
-      const pad = 3
+      // 左右留白收紧（2px × s），折线尽量占满宽度，起伏更明显
+      const pad = Math.max(2, 2 * Math.max(1, s))
       const max = Math.max(...series)
       const min = Math.min(...series)
       const span = Math.max(1, max - min)
+      const px_ = (i: number) => pad + (i * (w - pad * 2)) / (series.length - 1)
+      const py_ = (v: number) => plotTop + (1 - (v - min) / span) * (plotH - 2)
+      // 折线 + 数据点（颜色可配置，无面积填充）
+      ctx.strokeStyle = ink
+      ctx.fillStyle = ink
       ctx.beginPath()
       series.forEach((v, i) => {
-        const x = pad + (i * (w - pad * 2)) / (series.length - 1)
-        const y = py0 + ph - pad - ((v - min) / span) * (ph - pad * 2)
-        if (i === 0) ctx.moveTo(x, y)
-        else ctx.lineTo(x, y)
+        const x_ = px_(i)
+        const y_ = py_(v)
+        if (i === 0) ctx.moveTo(x_, y_)
+        else ctx.lineTo(x_, y_)
       })
       ctx.stroke()
+      const dot = Math.max(2, Math.min(4, (degrade ? 1 : s) + 1))
+      series.forEach((v, i) =>
+        ctx.fillRect(Math.round(px_(i)) - dot / 2, Math.round(py_(v)) - dot / 2, dot, dot),
+      )
+
+      // 底部刻度（1x 以上才画，点阵完整清晰）
+      if (bottomTexts.length) {
+        const n = bottomTexts.length
+        bottomTexts.forEach((lb, i) =>
+          drawText(lb, Math.round((i * w) / n) + 1, plotBottom + 1, Math.floor(w / n) - 2, bottomBand),
+        )
+      }
       break
     }
     case 'pie': {
-      // 虚拟样例饼图（云端按数据集真实渲染）：可编辑标题 + 圆 + 分隔半径
+      // 虚拟样例饼图（云端按数据集真实渲染）：可编辑标题 + 圆；线条颜色可配
       const title = comp.attrs.title
       let cy0 = 0
       if (title) {
@@ -304,14 +349,9 @@ function drawComponent(ctx: CanvasRenderingContext2D, comp: LibComponent) {
       const cx = w / 2
       const cy = cy0 + bh / 2
       const r = Math.max(2, Math.min(w, bh) / 2 - 1)
+      ctx.strokeStyle = comp.attrs.color === 'red' ? '#e4574c' : '#000000'
       ctx.beginPath()
       ctx.arc(cx, cy, r, 0, Math.PI * 2)
-      ctx.stroke()
-      ctx.beginPath()
-      ctx.moveTo(cx, cy)
-      ctx.lineTo(cx + r, cy)
-      ctx.moveTo(cx, cy)
-      ctx.lineTo(cx + r * 0.4, cy + r * 0.9)
       ctx.stroke()
       break
     }
@@ -375,8 +415,13 @@ export function renderToCells(comp: LibComponent): string {
     const r = data[i * 4]
     const g = data[i * 4 + 1]
     const b = data[i * 4 + 2]
-    const lum = 0.299 * r + 0.587 * g + 0.114 * b
-    out += lum < 150 ? '#' : '.'
+    // 红色像素（图表序列可配置彩色）：r 明显大于 g/b → 'R'
+    if (r >= 120 && r > g + 40 && r > b + 40) {
+      out += 'R'
+    } else {
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b
+      out += lum < 150 ? '#' : '.'
+    }
   }
   return out
 }
@@ -399,7 +444,8 @@ export function textContentSize(comp: LibComponent): { w: number; h: number } | 
 }
 
 /** 把组件放到画布上（成为可随时拖动/缩放/编辑的图层）；
- *  文本/时间按内容自适应：取能放进画布的最大整数倍（≤3x），保证点阵清晰可读 */
+ *  文本/时间按内容自适应：取能放进画布的最大整数倍（≤3x），保证点阵清晰可读；
+ *  图表按 1x 设计稿放置（缩放时同样按整数倍限制，见 chartDesignSize） */
 export async function placeComponent(comp: LibComponent, ox: number, oy: number) {
   await ensureFontLoaded()
   const store = useDisplayStore()
@@ -415,6 +461,10 @@ export async function placeComponent(comp: LibComponent, ox: number, oy: number)
       w = Math.min(size.w * s + 2, store.width)
       h = Math.min(size.h * s + 2, store.height)
     }
+  } else if (comp.kind === 'chart') {
+    const d = chartDesignSize(comp)
+    w = Math.min(Math.max(4, d.w), store.width)
+    h = Math.min(Math.max(4, d.h), store.height)
   }
   w = Math.min(Math.max(4, Math.round(w)), store.width)
   h = Math.min(Math.max(4, Math.round(h)), store.height)
@@ -448,20 +498,56 @@ export function fitPlacedText(pc: PlacedComponent) {
   }
 }
 
-/** 把放置组件图层合并到底色网格上：返回叠加后的格子颜色数组 */
+/**
+ * 图表 1x 设计稿尺寸：文字（标题/y-max/刻度）固定 1x 点阵高度，
+ * 绘图区优先保底 PLOT_MIN，避免文字占比过大导致折线起伏不明显。
+ * 图表缩放与文本一样按整数倍限制（1x 设计稿的 s 倍），保证文字与线条不发糊。
+ */
+const CHART_PLOT_MIN = 36
+
+export function chartDesignSize(comp: LibComponent): { w: number; h: number } {
+  const titleBuf = comp.attrs.title ? textToBuffer(String(comp.attrs.title)) : null
+  const ymaxBuf = textToBuffer('12.5k')
+  const bottoms = comp.attrs['x-ticks']
+    ? ['1月', '6月', '12月']
+    : comp.attrs['x-label']
+      ? [String(comp.attrs['x-label'])]
+      : []
+  const bottomBufs = bottoms.map((t) => textToBuffer(t))
+  const topH = Math.max(titleBuf?.height ?? 0, ymaxBuf.height)
+  const bottomH = bottomBufs.length ? Math.max(...bottomBufs.map((b) => b.height)) : 0
+  const tickW = bottomBufs.reduce((a, b) => a + b.width + 6, -6)
+  const w0 = Math.max(40, (titleBuf?.width ?? 0) + ymaxBuf.width + 10, tickW + 4)
+  return { w: Math.ceil(w0), h: topH + CHART_PLOT_MIN + bottomH }
+}
+
+/** 图表放置组件：框小于 1x 设计稿时扩大到 1x（避免文字降级发糊） */
+export function fitPlacedChart(pc: PlacedComponent) {
+  const store = useDisplayStore()
+  if (pc.comp.kind !== 'chart') return
+  const d = chartDesignSize(pc.comp)
+  if (pc.w < d.w || pc.h < d.h) {
+    pc.w = Math.min(Math.max(4, d.w), store.width - pc.x)
+    pc.h = Math.min(Math.max(4, d.h), store.height - pc.y)
+  }
+}
+
+/** 把放置组件图层合并到底色网格上：返回叠加后的格子颜色数组（'R' 为红色序列像素） */
 export function flattenPlaced(baseCells: string[], w: number, h: number): string[] {
   const out = baseCells.slice()
   const store = useDisplayStore()
   const ink = store.darkestColor.hex
+  const red = store.palette.find((c) => c.name === '红')?.hex ?? '#e4574c'
   for (const pc of store.placedComponents) {
     const pattern = placedPattern(pc)
     for (let y = 0; y < pc.h; y++) {
       for (let x = 0; x < pc.w; x++) {
-        if (pattern[y * pc.w + x] !== '#') continue
+        const ch = pattern[y * pc.w + x]
+        if (ch !== '#' && ch !== 'R') continue
         const gx = pc.x + x
         const gy = pc.y + y
         if (gx < 0 || gy < 0 || gx >= w || gy >= h) continue
-        out[gy * w + gx] = ink
+        out[gy * w + gx] = ch === 'R' ? red : ink
       }
     }
   }

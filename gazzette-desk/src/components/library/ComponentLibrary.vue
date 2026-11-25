@@ -112,7 +112,7 @@ function onDragStart(e: DragEvent, comp: LibComponent) {
 
 .clib__grid {
   display: grid;
-  grid-template-columns: repeat(2, 1fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 6px;
 }
 
@@ -166,6 +166,7 @@ function onDragStart(e: DragEvent, comp: LibComponent) {
   justify-content: center;
   gap: 6px;
   width: 100%;
+  min-width: 0;
   padding: 12px 6px 9px;
   border: 2px solid var(--ink);
   background: var(--paper);
