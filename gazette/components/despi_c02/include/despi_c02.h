@@ -92,20 +92,6 @@ void despi_c02_draw_circle(int cx, int cy, int r, despi_c02_color_t color);
 void despi_c02_fill_circle(int cx, int cy, int r, despi_c02_color_t color);
 
 /* ================================================================
- * 文字 (内嵌 5×7 字体)
- * ================================================================ */
-
-/**
- * @brief 绘制字符串
- * @param x,y   起始坐标 (左上角)
- * @param text  UTF-8/ASCII 字符串 (支持 \n 换行)
- * @param color 文字颜色
- * @param scale 缩放倍数 (1=5×7, 2=10×14, 3=15×21, …)
- */
-void despi_c02_draw_text(int x, int y, const char *text,
-                         despi_c02_color_t color, uint8_t scale);
-
-/* ================================================================
  * 图像数据
  * ================================================================ */
 
