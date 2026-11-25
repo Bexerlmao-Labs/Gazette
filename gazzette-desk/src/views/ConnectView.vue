@@ -23,29 +23,29 @@ watch(
         <PixelIcon name="bluetooth" :size="34" />
       </div>
 
-      <h1 class="gate__title">PIXELINK</h1>
+      <h1 class="gate__title">GAZETTE DESK</h1>
       <p class="gate__sub">墨水屏蓝牙工作台 · E-PAPER BLE STUDIO</p>
 
       <div class="gate__steps">
         <div class="gate__step">
           <span class="gate__num">1</span>
           <div>
-            <strong>配对设备</strong>
-            <p>先在电脑系统蓝牙设置中手动配对 ESP32 开发板</p>
+            <strong>不要在系统蓝牙里配对</strong>
+            <p>若之前已手动配对过，请先在系统蓝牙设置中删除配对记录，否则连接会被系统踢断</p>
           </div>
         </div>
         <div class="gate__step">
           <span class="gate__num">2</span>
           <div>
-            <strong>网页连接</strong>
-            <p>点击下方按钮，在浏览器弹窗中选择你的开发板</p>
+            <strong>网页直连</strong>
+            <p>点击下方按钮，在浏览器弹窗中选择 PaperDisplay 设备即可，无需系统配对</p>
           </div>
         </div>
         <div class="gate__step">
           <span class="gate__num">3</span>
           <div>
-            <strong>同步尺寸并注册</strong>
-            <p>连接后自动读取屏幕尺寸并向云端注册设备</p>
+            <strong>同步信息并注册</strong>
+            <p>连接后自动读取设备信息/网络状态，并向云端注册设备</p>
           </div>
         </div>
       </div>

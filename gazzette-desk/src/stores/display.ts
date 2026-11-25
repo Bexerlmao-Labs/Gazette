@@ -1,12 +1,13 @@
 import { computed, reactive, ref, shallowRef, watch } from 'vue'
 import { defineStore } from 'pinia'
 import { registerDevice } from '@/utils/cloud-api'
+import { useAppConfigStore } from '@/stores/app-config'
 import { flattenPlaced, type PlacedComponent } from '@/components/library/library'
 import { onFontLoaded } from '@/components/library/font'
 
 export type Tool = 'pen' | 'eraser' | 'fill' | 'rect' | 'line'
 export type PixelShape = 'square' | 'round'
-export type ModalName = 'wifi' | 'export' | 'settings' | 'datasource' | null
+export type ModalName = 'wifi' | 'export' | 'settings' | 'datasource' | 'backend' | null
 
 export interface InkColor {
   hex: string
@@ -360,6 +361,87 @@ export const useDisplayStore = defineStore('display', () => {
   let txChar: BluetoothRemoteGATTCharacteristic | null = null
   let rxBuffer = ''
 
+  /* ----------------------------------------- v1 JSON 协议（请求/响应/事件） */
+  type JsonMsg = Record<string, unknown>
+  let reqSeq = 0
+  /** id → resolve：蓝牙响应与请求按 id 匹配 */
+  const pending = new Map<number, { resolve: (m: JsonMsg) => void }>()
+
+  function nextId() {
+    reqSeq = (reqSeq % 65535) + 1
+    return reqSeq
+  }
+
+  /** 发送一条 v1 JSON 命令并等待同 id 响应（超时抛错） */
+  function sendCommand(
+    cmd: string,
+    params: Record<string, unknown> = {},
+    timeoutMs = 3000,
+  ): Promise<JsonMsg> {
+    return new Promise((resolve, reject) => {
+      if (!rxChar) {
+        reject(new Error('蓝牙未连接'))
+        return
+      }
+      const id = nextId()
+      const timer = setTimeout(() => {
+        pending.delete(id)
+        reject(new Error(`${cmd} 响应超时`))
+      }, timeoutMs)
+      pending.set(id, {
+        resolve: (m) => {
+          clearTimeout(timer)
+          resolve(m)
+        },
+      })
+      writeRaw(`${JSON.stringify({ v: 1, id, cmd, ...params })}\n`).catch((e) => {
+        clearTimeout(timer)
+        pending.delete(id)
+        reject(e)
+      })
+    })
+  }
+
+  /** 分发一条设备发来的 JSON 消息：事件 / 响应 */
+  function handleJsonMessage(m: JsonMsg) {
+    if (m.status === 'event') {
+      const event = String(m.event ?? '')
+      if (event === 'wifi_connected') {
+        wifi.linkConnected = true
+        wifi.ip = String(m.ip ?? '')
+        wifi.rssi = Number(m.rssi ?? 0)
+        log(`< wifi_connected ip=${wifi.ip} rssi=${wifi.rssi}`)
+        notify(`WiFi 已连接（${wifi.ip}）`)
+      } else if (event === 'wifi_failed') {
+        wifi.linkConnected = false
+        const code = String(m.code ?? '')
+        log(`< wifi_failed ${code}`)
+        notify(`WiFi 连接失败：${code}`)
+      } else if (event === 'wifi_disconnected') {
+        wifi.linkConnected = false
+        wifi.ip = ''
+        log('< wifi_disconnected')
+      }
+      return
+    }
+
+    const id = Number(m.id ?? 0)
+    const waiter = id > 0 ? pending.get(id) : undefined
+    if (waiter) {
+      pending.delete(id)
+      waiter.resolve(m)
+      return
+    }
+    log(`< ${JSON.stringify(m)}`)
+  }
+
+  /** 响应错误转为可读信息 */
+  function errText(m: JsonMsg): string {
+    const code = String(m.code ?? '')
+    const msg = String(m.msg ?? '')
+    return msg ? `${code} ${msg}`.trim() : code || '未知错误'
+  }
+
   function log(line: string) {
     const d = new Date()
     const t = [d.getHours(), d.getMinutes(), d.getSeconds()]
@@ -383,10 +465,20 @@ export const useDisplayStore = defineStore('display', () => {
     }
   }
 
-  /** 解析开发板发来的文本行，SIZE 指令用于同步屏幕尺寸，SN 指令用于云端注册 */
+  /** 解析开发板发来的文本行：
+   *  - 单行 JSON（v1 协议响应/事件，见 gazette/docs/bluetooth-communication-protocol.md）
+   *  - 兼容旧固件 SIZE:w,h / SN:xxx 明文指令 */
   function handleLine(line: string) {
     const trimmed = line.trim()
     if (!trimmed) return
+    if (trimmed.startsWith('{')) {
+      try {
+        handleJsonMessage(JSON.parse(trimmed) as Record<string, unknown>)
+      } catch {
+        log(`< ${trimmed}`)
+      }
+      return
+    }
     const size = trimmed.match(/^SIZE[:=](\d+)\s*[x×,]\s*(\d+)/i)
     if (size) {
       const w = Number(size[1])
@@ -473,14 +565,34 @@ export const useDisplayStore = defineStore('display', () => {
       log(`< 已连接 ${ble.deviceName}`)
       notify('蓝牙连接成功')
 
-      // 向开发板请求屏幕尺寸与 SN（设备回复 SIZE:w,h / SN:xxx）
-      await writeRaw('SIZE?\n')
-      await writeRaw('SN?\n')
+      // 向开发板握手：读取设备信息与当前网络状态（v1 JSON 协议）
+      try {
+        const info = await sendCommand('info')
+        if (info.status === 'ok') {
+          log(`< info fw=${info.fw} model=${info.model} proto=${info.proto}`)
+          // 设备回传屏幕尺寸则自动同步画布（缺省用当前画布尺寸）
+          if (typeof info.width === 'number' && typeof info.height === 'number'
+            && info.width > 0 && info.height > 0) {
+            resize(info.width, info.height)
+            log(`< SIZE ${info.width}x${info.height} · 屏幕尺寸已同步`)
+            notify(`已读取屏幕尺寸 ${info.width} × ${info.height}`)
+          }
+        }
+      } catch {
+        log('! 设备未回复 info（旧固件？）')
+      }
+      await refreshWifiStatus().catch(() => {})
       await registerCloudDevice()
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       log(`! 连接失败 ${message}`)
-      notify('蓝牙连接失败，请确认已配对后重试')
+      const hint = message.includes('NotFoundError')
+        ? '浏览器未选到设备或设备不在广播中'
+        : message.includes('NetworkError')
+          ? '连接被系统踢断：若在系统蓝牙里配对过此设备，请删除配对记录后重试'
+          : '请确认设备正在广播后重试'
+      log(`! ${hint}`)
+      notify(hint)
       cleanupBle()
     } finally {
       ble.connecting = false
@@ -574,10 +686,32 @@ export const useDisplayStore = defineStore('display', () => {
     }
   }
 
-  /* ----------------------------------------------- WiFi 配置（写入开发板） */
-  const wifi = reactive({ ssid: '', password: '' })
+  /* ---------------------------------------- WiFi 配置（v1 JSON 协议，写入开发板） */
+  const wifi = reactive({
+    ssid: '',
+    password: '',
+    /** 开发板当前 WiFi 连接状态（事件/查询回填） */
+    linkConnected: false,
+    ip: '',
+    rssi: 0,
+    /** 开发板上已保存的后端地址（null = 未配置） */
+    deviceUrl: null as string | null,
+  })
   const wifiWriting = ref(false)
 
+  /** 查询开发板当前 WiFi/后端地址状态（蓝牙连接后与配网页打开时调用） */
+  async function refreshWifiStatus() {
+    const r = await sendCommand('wifi_status')
+    if (r.status !== 'ok') throw new Error(errText(r))
+    wifi.linkConnected = r.connected === true
+    wifi.ip = typeof r.ip === 'string' ? r.ip : ''
+    wifi.rssi = typeof r.rssi === 'number' ? r.rssi : 0
+    wifi.deviceUrl = typeof r.url === 'string' ? r.url : null
+    if (typeof r.ssid === 'string' && !wifi.ssid) wifi.ssid = r.ssid
+    log(`< wifi_status connected=${wifi.linkConnected} ip=${wifi.ip || '-'} url=${wifi.deviceUrl ?? '-'}`)
+  }
+
+  /** 通过蓝牙配网：wifi_set（保存 NVS）→ wifi_connect → 等待 connected/failed 事件 */
   async function writeWifiConfig() {
     if (!ble.connected) {
       notify('请先连接蓝牙')
@@ -590,16 +724,66 @@ export const useDisplayStore = defineStore('display', () => {
     }
     wifiWriting.value = true
     try {
-      log(`> WIFI "${wifi.ssid}"`)
-      await writeRaw(`WIFI:${wifi.ssid},${wifi.password}\n`)
-      log('< WiFi 配置已写入开发板')
-      notify('WiFi 配置已写入开发板')
+      const set = await sendCommand('wifi_set', { ssid: wifi.ssid.trim(), pwd: wifi.password })
+      if (set.status !== 'ok') throw new Error(`保存失败：${errText(set)}`)
+      log(`> wifi_set "${wifi.ssid.trim()}" ok`)
+
+      wifi.linkConnected = false
+      const conn = await sendCommand('wifi_connect', {}, 5000)
+      if (conn.status !== 'ok') throw new Error(`连接失败：${errText(conn)}`)
+      log('> wifi_connect 已开始，等待设备上报…')
+
+      // 连接结果由 wifi_connected / wifi_failed 事件异步上报（handleJsonMessage 回填）
+      await waitFor(() => wifi.linkConnected, 20000)
+      if (!wifi.linkConnected) throw new Error('等待连接结果超时（20s）')
+      notify('WiFi 配置成功，设备已联网')
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
-      log(`! 写入失败 ${message}`)
-      notify('WiFi 配置写入失败')
+      log(`! 配网失败 ${message}`)
+      notify(`WiFi 配置失败：${message}`)
     } finally {
       wifiWriting.value = false
+    }
+  }
+
+  /** 断开开发板的 WiFi 连接 */
+  async function disconnectBoardWifi() {
+    if (!ble.connected) {
+      notify('请先连接蓝牙')
+      return
+    }
+    try {
+      const r = await sendCommand('wifi_disconnect')
+      if (r.status !== 'ok') throw new Error(errText(r))
+      wifi.linkConnected = false
+      wifi.ip = ''
+      notify('已断开开发板 WiFi')
+    } catch (error) {
+      notify(`断开失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  /** 把前端配置的后端地址（画面来源）通过 server_set 写入开发板（NVS 持久化） */
+  async function syncBackendUrlToDevice() {
+    if (!ble.connected) {
+      notify('请先连接蓝牙')
+      return
+    }
+    const url = useAppConfigStore().backendUrl
+    if (!url) {
+      notify('请先在「墨水屏设置」中填写后端地址')
+      return
+    }
+    try {
+      const r = await sendCommand('server_set', { url })
+      if (r.status !== 'ok') throw new Error(errText(r))
+      wifi.deviceUrl = url
+      log(`> server_set ${url}`)
+      notify('后端地址已写入开发板')
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      log(`! server_set 失败 ${message}`)
+      notify(`写入后端地址失败：${message}`)
     }
   }
 
@@ -693,6 +877,9 @@ export const useDisplayStore = defineStore('display', () => {
     wifi,
     wifiWriting,
     writeWifiConfig,
+    refreshWifiStatus,
+    disconnectBoardWifi,
+    syncBackendUrlToDevice,
     // 放置组件
     placedComponents,
     selectedPlacedUid,

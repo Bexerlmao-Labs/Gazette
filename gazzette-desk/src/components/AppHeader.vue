@@ -1,8 +1,25 @@
 <script setup lang="ts">
+import { useRouter } from 'vue-router'
 import PixelIcon from '@/components/PixelIcon.vue'
 import { useDisplayStore } from '@/stores/display'
+import { useAppConfigStore } from '@/stores/app-config'
 
 const store = useDisplayStore()
+const appConfig = useAppConfigStore()
+const router = useRouter()
+
+/** 点击「未连接」状态：无论是否开发者模式都引导连接蓝牙 */
+function onStatusClick() {
+  if (!store.ble.connected) {
+    router.push({ name: 'connect' })
+  }
+}
+
+/** 蓝牙推送完成后跳转「网络连接中」，引导配网/确认联网 */
+async function onPush() {
+  await store.push()
+  router.push({ name: 'network' })
+}
 </script>
 
 <template>
@@ -25,18 +42,37 @@ const store = useDisplayStore()
         <rect x="1" y="6" width="1" height="1" fill="#ffc857" />
       </svg>
       <span class="hd__names">
-        <strong>PIXELINK</strong>
+        <strong>GAZETTE DESK</strong>
         <em>E-PAPER BLE STUDIO</em>
       </span>
     </div>
 
     <div class="hd__right">
-      <div class="status" :class="{ 'is-on': store.ble.connected }">
+      <!-- 蓝牙状态: 未连接时点击引导连接 -->
+      <button
+        class="status"
+        :class="{ 'is-on': store.ble.connected }"
+        type="button"
+        :title="store.ble.connected ? store.ble.deviceName : '点击连接蓝牙设备'"
+        @click="onStatusClick"
+      >
         <i class="status__dot" />
         <span class="status__label">{{
           store.ble.connected ? store.ble.deviceName : '未连接'
         }}</span>
-      </div>
+      </button>
+
+      <!-- 后端服务地址: 显眼入口, 未配置时警示 -->
+      <button
+        class="btn btn--sm btn--ghost btn--backend"
+        :class="{ 'btn--warn': !appConfig.backendUrl }"
+        type="button"
+        :title="appConfig.backendUrl || '尚未配置后端地址，点击设置'"
+        @click="store.openModal('backend')"
+      >
+        <PixelIcon name="plug" :size="14" />
+        {{ appConfig.backendUrl || '后端未配置' }}
+      </button>
 
       <button
         class="btn btn--ghost btn--sm"
@@ -62,7 +98,7 @@ const store = useDisplayStore()
       <button
         class="btn btn--primary"
         :disabled="store.ble.pushing || !store.ble.connected"
-        @click="store.push()"
+        @click="onPush"
       >
         <PixelIcon name="send" :size="15" />
         {{ store.ble.pushing ? '推送中…' : '蓝牙推送' }}
@@ -123,32 +159,59 @@ const store = useDisplayStore()
   margin-left: auto;
 }
 
+/* 蓝牙状态按钮 */
 .status {
-  display: flex;
+  display: inline-flex;
   align-items: center;
   gap: 8px;
-  height: 32px;
-  padding: 0 10px;
-  border: 2px solid var(--ink);
-  background: var(--paper-2);
-  font-size: 10px;
-  letter-spacing: 0.1em;
+  padding: 7px 12px;
+  border: 2px dashed var(--muted);
+  color: var(--muted);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  cursor: pointer;
+}
+
+.status:hover {
+  border-color: var(--ink);
+  color: var(--ink);
+}
+
+.status.is-on {
+  border-style: solid;
+  border-color: var(--ink);
+  color: var(--ink);
+  background: var(--accent-soft);
+  cursor: default;
 }
 
 .status__dot {
   width: 8px;
   height: 8px;
-  background: var(--line);
-  box-shadow: inset 0 0 0 1px var(--ink);
+  border: 2px solid currentColor;
+  background: var(--paper);
 }
 
 .status.is-on .status__dot {
-  background: var(--good);
-  box-shadow:
-    inset 0 0 0 1px var(--ink),
-    0 0 0 2px rgba(61, 122, 90, 0.18);
+  background: var(--accent);
 }
 
+/* 后端地址按钮 */
+.btn--backend {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.btn--warn {
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 700;
+}
 .status__label {
   max-width: 120px;
   overflow: hidden;
@@ -197,9 +260,8 @@ const store = useDisplayStore()
     padding: 0 8px;
   }
 
-  .hd__right .btn:not(.iconbtn):not(.btn--ghost) {
-    padding: 0 10px;
-    font-size: 10px;
+  .btn--backend {
+    max-width: 120px;
   }
 }
 </style>
