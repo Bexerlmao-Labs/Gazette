@@ -114,7 +114,7 @@ nus_rx_chr_access_cb(uint16_t conn_handle, uint16_t attr_handle,
     }
     s_rx_buf[total] = '\0';
 
-    ESP_LOGI(TAG, "RX %u bytes: %s", (unsigned)total, s_rx_buf);
+    ESP_LOGD(TAG, "RX %u bytes", (unsigned)total);
 
     bt_on_receive_fn_t cb;
     void *cb_arg;
@@ -521,6 +521,8 @@ bt_send_internal(const uint8_t *data, size_t len)
     } else {
         struct os_mbuf *om = ble_hs_mbuf_from_flat(data, len);
         if (om == NULL) {
+            /* mbuf 耗尽: 高频写入(如画面帧)打满 msys 池, 稍后重试即可 */
+            ESP_LOGW(TAG, "send failed: mbuf exhausted (ESP_ERR_NO_MEM)");
             status = BLE_HS_ENOMEM;
             err = ESP_ERR_NO_MEM;
         } else {
