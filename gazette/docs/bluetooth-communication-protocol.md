@@ -137,7 +137,7 @@
 → {"cmd":"wifi_status"}
 ← {"cmd":"wifi_status","status":"ok",
    "connected":true, "ip":"192.168.1.23", "rssi":-58,
-   "ssid":"MyHome-WiFi", "has_cred":true}
+   "ssid":"MyHome-WiFi", "has_cred":true, "url":"http://192.168.1.5:8080"}
 ```
 
 | 字段 | 说明 |
@@ -146,6 +146,7 @@
 | `ip` / `rssi` | 未连接时为 `null` |
 | `ssid` | 当前 NVS 中保存的 ssid；从未配置过为 `null` |
 | `has_cred` | 是否已通过 `wifi_set` 配置过 |
+| `url` | 后端服务地址（§3.8），未配置为 `null` |
 
 > 安全约定：`wifi_status` **不回传密码**，任何命令都不回传 `pwd`。
 
@@ -164,7 +165,8 @@
 → {"cmd":"info"}
 ← {"cmd":"info","status":"ok",
    "name":"PaperDisplay","proto":1,
-   "fw":"0.1.0","model":"GDEY042Z98"}
+   "fw":"0.1.0","model":"GDEY042Z98",
+   "width":400,"height":300}
 ```
 
 | 字段 | 说明 |
@@ -172,8 +174,29 @@
 | `proto` | 本文档协议版本号，App 据此做兼容判断 |
 | `fw`    | 固件版本字符串（`esp_app_get_description()`） |
 | `model` | 屏幕型号常量 |
+| `width` / `height` | 屏幕像素尺寸，App 连接后据此自动同步画布尺寸 |
 
-### 3.8 预留（暂不实现，App 请勿依赖）
+### 3.8 `server_set` / `server_get` — 配置后端服务地址 ⭐
+
+设备后续从后端拉取画面（位图）内容，`server_set` 把后端的 base 地址写入 NVS
+（namespace `"srv_cfg"`，键 `"url"`，≤128 字节，重启后保留）。
+前端编辑器（gazzette-desk）通过此命令把「从哪里取画面」告诉设备。
+
+```json
+→ {"cmd":"server_set", "url":"http://192.168.1.5:8080"}
+← {"cmd":"server_set","status":"ok"}
+→ {"cmd":"server_get"}
+← {"cmd":"server_get","status":"ok","url":"http://192.168.1.5:8080"}
+← {"cmd":"server_get","status":"ok","url":null}      ← 未配置过
+```
+
+行为约定：
+
+1. `url` 必须以 `http://` 或 `https://` 开头（完整 base 地址，含端口，不以 `/` 结尾也可，设备拼接路径时自动处理）；
+2. 校验通过后先写 NVS 再回 `ok`，失败回 `ERR_NVS`；过长回 `ERR_TOO_LONG`，格式错误回 `ERR_INVALID_ARG`；
+3. `wifi_status` 响应中的 `url` 字段同样可查询当前值。
+
+### 3.9 预留（暂不实现，App 请勿依赖）
 
 - `wifi_scan` — 扫描周围 AP 列表（e-paper 低功耗场景下收益低，暂缓）。
 - `ota_begin` / `ota_data` / `ota_end` — 蓝牙 OTA 升级，另行文档约定。

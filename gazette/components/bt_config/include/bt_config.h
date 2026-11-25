@@ -7,7 +7,12 @@
 #ifndef GAZETTE_BT_CONFIG_H
 #define GAZETTE_BT_CONFIG_H
 
+#include <stddef.h>
 #include "esp_err.h"
+
+/** 屏幕尺寸(info 命令回传给前端, 与 despi_c02 面板 GDEY042Z98 一致) */
+#define BT_CFG_SCREEN_WIDTH     400
+#define BT_CFG_SCREEN_HEIGHT    300
 
 #ifdef __cplusplus
 extern "C" {
@@ -36,6 +41,15 @@ esp_err_t bt_config_deinit(void);
  * @brief 是否正在执行 wifi_connect(等待 IP / 重试中)
  */
 bool bt_config_is_connecting(void);
+
+/**
+ * @brief 读取后端服务地址(NVS 持久化, 由 BLE server_set 命令写入)
+ *
+ * @param buf     输出缓冲区(未配置时写入空串)
+ * @param buf_len 缓冲区大小
+ * @return true 已配置且写入成功; false 未配置
+ */
+bool bt_config_get_server_url(char *buf, size_t buf_len);
 
 #ifdef __cplusplus
 }

@@ -19,6 +19,7 @@
 #include "freertos/queue.h"
 #include "esp_log.h"
 #include "esp_app_desc.h"
+#include "nvs.h"
 #include "cJSON.h"
 
 #include "bluetooth.h"
@@ -34,6 +35,11 @@ static const char *TAG = "bt_config";
 /* 参数长度限制(与 wifi_service / 协议文档一致) */
 #define BT_CFG_MAX_SSID_LEN    32
 #define BT_CFG_MAX_PWD_LEN     64
+
+/* 后端服务地址(拉取画面内容的来源)持久化: NVS namespace 与键名 */
+#define BT_CFG_SERVER_NVS_NS    "srv_cfg"
+#define BT_CFG_SERVER_NVS_KEY   "url"
+#define BT_CFG_MAX_URL_LEN      128
 
 /* 工作任务 */
 #define BT_CFG_WORK_STACK      4096
@@ -62,6 +68,9 @@ typedef enum {
 static bool s_initialized = false;
 static QueueHandle_t s_work_queue = NULL;
 static volatile bool s_connecting = false;   /* 仅工作任务与分发线程读写, 且只做一次置位 */
+
+/* 后端服务地址(RAM 缓存, 启动时从 NVS 加载; 写入走 server_set) */
+static char s_server_url[BT_CFG_MAX_URL_LEN + 1] = "";
 
 /* ==================================================================
  * 发送辅助
@@ -222,6 +231,8 @@ static void handle_info(int id)
     cJSON_AddNumberToObject(r, "proto", BT_CFG_PROTO_VERSION);
     cJSON_AddStringToObject(r, "fw", app->version);
     cJSON_AddStringToObject(r, "model", BT_CFG_DEVICE_MODEL);
+    cJSON_AddNumberToObject(r, "width", BT_CFG_SCREEN_WIDTH);
+    cJSON_AddNumberToObject(r, "height", BT_CFG_SCREEN_HEIGHT);
     send_json(r);
     cJSON_Delete(r);
 }
@@ -317,6 +328,12 @@ static void handle_wifi_status(int id)
         cJSON_AddNullToObject(r, "ssid");
     }
     cJSON_AddBoolToObject(r, "has_cred", wifi_service_has_credentials());
+    /* 后端服务地址: 未配置为 null, App 可据此判断是否需要下发 server_set */
+    if (s_server_url[0] != '\0') {
+        cJSON_AddStringToObject(r, "url", s_server_url);
+    } else {
+        cJSON_AddNullToObject(r, "url");
+    }
     send_json(r);
     cJSON_Delete(r);
 }
@@ -332,6 +349,61 @@ static void handle_wifi_reset(int id)
     if (was_connected) {
         send_event_wifi_disconnected();
     }
+}
+
+/* ------------------------- 后端服务地址 ------------------------- */
+
+static void handle_server_set(int id, cJSON *root)
+{
+    cJSON *url = cJSON_GetObjectItem(root, "url");
+    if (!cJSON_IsString(url) || url->valuestring[0] == '\0') {
+        reply_err(id, "server_set", ERR_MISSING_ARG, "url required");
+        return;
+    }
+    const char *u = url->valuestring;
+    if (strncmp(u, "http://", 7) != 0 && strncmp(u, "https://", 8) != 0) {
+        reply_err(id, "server_set", ERR_INVALID_ARG,
+                  "url must start with http:// or https://");
+        return;
+    }
+    if (strlen(u) > BT_CFG_MAX_URL_LEN) {
+        reply_err(id, "server_set", ERR_TOO_LONG, NULL);
+        return;
+    }
+
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(BT_CFG_SERVER_NVS_NS, NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        err = nvs_set_str(h, BT_CFG_SERVER_NVS_KEY, u);
+        if (err == ESP_OK) {
+            err = nvs_commit(h);
+        }
+        nvs_close(h);
+    }
+    if (err == ESP_OK) {
+        strlcpy(s_server_url, u, sizeof(s_server_url));
+        ESP_LOGI(TAG, "server url saved: %s", s_server_url);
+        reply_ok(id, "server_set");
+    } else {
+        reply_err(id, "server_set", ERR_NVS, esp_err_to_name(err));
+    }
+}
+
+static void handle_server_get(int id)
+{
+    cJSON *r = cJSON_CreateObject();
+    if (!r) return;
+    cJSON_AddNumberToObject(r, "v", BT_CFG_PROTO_VERSION);
+    if (id > 0) cJSON_AddNumberToObject(r, "id", id);
+    cJSON_AddStringToObject(r, "cmd", "server_get");
+    cJSON_AddStringToObject(r, "status", "ok");
+    if (s_server_url[0] != '\0') {
+        cJSON_AddStringToObject(r, "url", s_server_url);
+    } else {
+        cJSON_AddNullToObject(r, "url");
+    }
+    send_json(r);
+    cJSON_Delete(r);
 }
 
 /** 分发单条已解析的请求 */
@@ -363,6 +435,8 @@ static void dispatch(cJSON *root)
     else if (strcmp(cmd, "wifi_disconnect") == 0) handle_wifi_disconnect(id);
     else if (strcmp(cmd, "wifi_status") == 0)    handle_wifi_status(id);
     else if (strcmp(cmd, "wifi_reset") == 0)     handle_wifi_reset(id);
+    else if (strcmp(cmd, "server_set") == 0)     handle_server_set(id, root);
+    else if (strcmp(cmd, "server_get") == 0)     handle_server_get(id);
     else reply_err(id, cmd, ERR_UNKNOWN_CMD, NULL);
 }
 
@@ -415,6 +489,16 @@ esp_err_t bt_config_init(void)
 {
     if (s_initialized) {
         return ESP_OK;
+    }
+
+    /* 0. 从 NVS 加载后端服务地址(未配置则保持空串) */
+    nvs_handle_t h;
+    if (nvs_open(BT_CFG_SERVER_NVS_NS, NVS_READONLY, &h) == ESP_OK) {
+        size_t len = sizeof(s_server_url);
+        if (nvs_get_str(h, BT_CFG_SERVER_NVS_KEY, s_server_url, &len) == ESP_OK) {
+            ESP_LOGI(TAG, "server url loaded from NVS: %s", s_server_url);
+        }
+        nvs_close(h);
     }
 
     /* 1. WiFi 子系统(内部会从 NVS 加载历史配网信息) */
@@ -472,4 +556,17 @@ esp_err_t bt_config_deinit(void)
 bool bt_config_is_connecting(void)
 {
     return s_connecting;
+}
+
+bool bt_config_get_server_url(char *buf, size_t buf_len)
+{
+    if (buf == NULL || buf_len == 0) {
+        return false;
+    }
+    if (s_server_url[0] == '\0') {
+        buf[0] = '\0';
+        return false;
+    }
+    strlcpy(buf, s_server_url, buf_len);
+    return true;
 }
