@@ -36,11 +36,15 @@ function replaceFont(next: FontData) {
   if (changed) for (const cb of loadedCallbacks) cb()
 }
 
+import { useAppConfigStore } from '@/stores/app-config'
+
+const apiUrl = (p: string) => useAppConfigStore().apiUrl(p)
+
 /** 与后端字库同步：成功则以后端为准覆盖内置副本，失败则继续用内置副本 */
 export function ensureFontLoaded(): Promise<FontData | null> {
   if (backendSynced) return Promise.resolve(fontData)
   if (!syncPromise) {
-    syncPromise = fetch('/api/font')
+    syncPromise = fetch(apiUrl('/api/font'))
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((d: FontData) => {
         if (d && d.glyphs && Object.keys(d.glyphs).length > 0) {

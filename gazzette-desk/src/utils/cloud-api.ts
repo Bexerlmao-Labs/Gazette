@@ -1,8 +1,9 @@
 /** 云端 API 轻封装：统一解包 R<T>，非 0 抛错 */
 import type { ApiResult, BitmapEncoding, CloudDevice, CloudScene, DeviceDisplay } from '@/types/cloud'
+import { useAppConfigStore } from '@/stores/app-config'
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, init)
+  const res = await fetch(useAppConfigStore().apiUrl(path), init)
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}`)
   }
@@ -45,7 +46,7 @@ export function deleteScene(id: number) {
 
 /** 渲染预览：返回 PNG blob 地址 */
 export async function previewScene(id: number, data: Record<string, unknown> = {}) {
-  const res = await fetch(`/api/scene/${id}/preview`, {
+  const res = await fetch(useAppConfigStore().apiUrl(`/api/scene/${id}/preview`), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(data),
