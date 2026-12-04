@@ -92,12 +92,15 @@
                 </configuration>
             </plugin>
             <!-- 库模块（common/device）没有 main class，默认跳过 repackage；
-                 仅 application 模块通过 <skip>false</skip> 打开 -->
+                 仅 application 模块通过 <skip>false</skip> 打开。
+                 outputDirectory 必须与 jar 插件一致，否则 fat jar 会写到模块自己的
+                 target/ 里，Dockerfile 拷到的仍是普通 jar（no main manifest attribute） -->
             <plugin>
                 <groupId>org.springframework.boot</groupId>
                 <artifactId>spring-boot-maven-plugin</artifactId>
                 <configuration>
                     <skip>true</skip>
+                    <outputDirectory>${maven.multiModuleProjectDirectory}/target</outputDirectory>
                 </configuration>
             </plugin>
             <plugin>
