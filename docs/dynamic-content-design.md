@@ -63,7 +63,7 @@ DSL 的本质：**把"动态区域"从底图中抠出来，用文本声明这些
 | `line` | `line 0,40,240,40 thickness=1` | 线段（装饰/分隔线） | ❌ |
 | `polyline` | `polyline 10,50 30,80 50,60 color=1` | 手绘风格静态折线装饰 | ❌ |
 | `rect` | `rect 0,0,240,20 fill=1` | 矩形/色块 | ❌ |
-| `chart` | `chart 10,60,220,80 type=line series=indoor_temp,outdoor_temp y-min=-10 y-max=40 legend=1 points=24` | 图表（见 3.3） | ✅ |
+| `chart` | `chart 10,60,220,80 type=line series=indoor_temp,outdoor_temp y-min=-10 y-max=40 points=24` | 图表（见 3.3） | ✅ |
 
 ### 3.3 chart：折线图/柱状图怎么办
 
@@ -76,11 +76,20 @@ DSL 的本质：**把"动态区域"从底图中抠出来，用文本声明这些
 5. 设备端**不解析图表**，图表由服务端栅格化后随最终位图下发（见 §5），这样 ESP32 端不需要任何图表逻辑。
 
 ```
-# 例子：双序列折线图 + 图例
-chart 10,60,220,80 type=line series=indoor_temp,outdoor_temp legend=1 points=24
+# 例子：双序列折线图
+chart 10,60,220,80 type=line series=indoor_temp,outdoor_temp points=24
 # 柱状图：过去 7 天步数
-chart 10,150,220,70 type=bar series=step_7d y-min=0 legend=0
+chart 10,150,220,70 type=bar series=step_7d y-min=0
+# 月度用量：标题在底、标明轴含义、每 3 个点标注具体值
+chart 10,150,220,90 type=line series=glm.usage.month_seq x-ticks=glm.usage.month_labels \
+  title=月度用量 title-pos=bottom x-label=月份 y-label=tokens point-labels=3 points=12
+# 饼图：各 Key 用量占比（圆环，圆外百分比标注）
+chart 10,150,120,120 type=pie series=glm.keys.pie_seq title=Key 用量
 ```
+
+图表文字版式（服务端与前端预览同一实现，见 `render/PixelText.java` / `library/micro-font.ts`）：
+文字一律 1x 点阵 —— 标题/轴含义走主字库（pixel-font.json），数字（刻度/y 上下限/点标注/百分比）
+走 3x5 微字库；标明 x 轴含义后刻度自动去「月」后缀；框太小时自动降级（去标题 → 去轴含义 → 纯图形）。
 
 ### 3.4 完整示例
 
