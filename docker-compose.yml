@@ -25,8 +25,8 @@ name: gazette
 
 services:
   gazette-backend:
-    # 必须写 TCR 全名：docker compose pull 才能从 TCR 拉取 CI 推送的镜像；
-    # 与 .woodpecker.yml build-push-image 步骤的 BACKEND_IMAGE 保持一致
+    # 镜像名与 .woodpecker.yml build-push-image 步骤一致：CI 在 NAS 本地构建后直接部署；
+    # 推送 TCR 仅作备份/回滚，日常部署不依赖云端拉取
     image: ccr.ccs.tencentyun.com/bexerlmao/gazette-press:latest
     container_name: gazette-backend
     restart: unless-stopped

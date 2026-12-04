@@ -69,5 +69,5 @@ steps:
       # cp 必须在 cd 之前：cd 后相对路径会解析到部署目录自身（自己拷自己）
       - cp docker-compose.yml /vol1/1000/application/gazette/docker-compose.yml
       - cd /vol1/1000/application/gazette
-      - docker compose pull gazette-backend
+      # 镜像由 build-push-image 步骤在本机 daemon 构建，直接用本地镜像；TCR 推送仅作备份，不回拉
       - docker compose up -d --remove-orphans
