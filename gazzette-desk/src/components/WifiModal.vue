@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted } from 'vue'
+import { onMounted, ref } from 'vue'
 import AppModal from '@/components/AppModal.vue'
 import PixelIcon from '@/components/PixelIcon.vue'
 import { useDisplayStore } from '@/stores/display'
@@ -8,6 +8,29 @@ import { useAppConfigStore } from '@/stores/app-config'
 const store = useDisplayStore()
 const appConfig = useAppConfigStore()
 
+/** 后端服务地址（可编辑，保存后可一键写入开发板） */
+const backendUrl = ref(appConfig.backendUrl)
+const backendSaved = ref(false)
+const syncing = ref(false)
+
+function saveBackend() {
+  appConfig.setBackendUrl(backendUrl.value)
+  backendUrl.value = appConfig.backendUrl
+  backendSaved.value = true
+  store.notify('后端地址已保存')
+  setTimeout(() => (backendSaved.value = false), 1500)
+}
+
+/** 把后端地址经蓝牙写入开发板（server_set，设备拉画面用） */
+async function syncBackend() {
+  syncing.value = true
+  try {
+    await store.syncBackendUrlToDevice()
+  } finally {
+    syncing.value = false
+  }
+}
+
 onMounted(() => {
   // 打开弹窗时刷新开发板当前网络状态
   if (store.ble.connected) store.refreshWifiStatus().catch(() => {})
@@ -15,7 +38,7 @@ onMounted(() => {
 </script>
 
 <template>
-  <AppModal title="WiFi 配置" subtitle="BLE NETWORK SETUP" @close="store.closeModal()">
+  <AppModal title="网络配置" subtitle="WIFI & BACKEND" @close="store.closeModal()">
     <!-- 开发板当前状态 -->
     <div class="status" :class="{ 'status--on': store.wifi.linkConnected }">
       <PixelIcon :name="store.wifi.linkConnected ? 'wifi' : 'bluetooth'" :size="14" />
@@ -63,28 +86,41 @@ onMounted(() => {
 
     <div class="divider" />
 
-    <!-- 后端地址（画面来源）同步到开发板 -->
+    <!-- 后端服务地址（画面来源）：与配网同处一处，未配置时强提醒 -->
+    <p class="section-title">后端服务 · 画面来源</p>
+    <div v-if="!appConfig.backendUrl" class="notice">
+      <PixelIcon name="plug" :size="13" />
+      <span>尚未配置后端地址！不配置的话，设备联网后不知道去哪里拉取画面，请填写下方地址并保存、写入开发板</span>
+    </div>
     <div class="field">
-      <label class="label" for="device-url">后端服务地址（画面来源）</label>
+      <label class="label" for="backend-url">服务地址</label>
       <input
-        id="device-url"
+        id="backend-url"
+        v-model="backendUrl"
         class="input"
-        :value="store.wifi.deviceUrl ?? '未配置'"
-        placeholder="http://192.168.1.5:8080"
+        placeholder="http://192.168.1.5:8080（留空 = 同源 /api）"
         spellcheck="false"
-        readonly
+        @keyup.enter="saveBackend"
       />
       <p class="hint">
-        前端本地配置的后端地址：<code>{{ appConfig.backendUrl || '同源（未单独配置）' }}</code>
+        当前：<code>{{ appConfig.backendUrl || '同源（未单独配置）' }}</code>
+        <template v-if="store.wifi.deviceUrl"> · 开发板：<code>{{ store.wifi.deviceUrl }}</code></template>
       </p>
-      <button
-        class="btn btn--block"
-        :disabled="!store.ble.connected || !appConfig.backendUrl"
-        @click="store.syncBackendUrlToDevice()"
-      >
-        <PixelIcon name="send" :size="14" />
-        把后端地址写入开发板（server_set）
-      </button>
+      <div class="field__row">
+        <button class="btn" @click="saveBackend">
+          <PixelIcon :name="backendSaved ? 'check' : 'plug'" :size="14" />
+          {{ backendSaved ? '已保存' : '保存地址' }}
+        </button>
+        <button
+          class="btn btn--primary"
+          :disabled="!store.ble.connected || !appConfig.backendUrl || syncing"
+          @click="syncBackend"
+        >
+          <PixelIcon name="send" :size="14" />
+          {{ syncing ? '写入中…' : '写入开发板（server_set）' }}
+        </button>
+      </div>
+      <p v-if="!store.ble.connected" class="hint">连接蓝牙后可把地址写入开发板</p>
     </div>
 
     <div v-if="store.ble.logs.length" class="term">
@@ -124,10 +160,40 @@ onMounted(() => {
   background: var(--paper-3);
 }
 
+.section-title {
+  color: var(--ink-2);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+}
+
+/* 未配置后端时的强提醒（accent 高亮 + 虚线框） */
+.notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px;
+  border: 2px dashed var(--accent);
+  background: var(--accent-soft);
+  color: var(--ink);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.7;
+}
+
 .field {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.field__row {
+  display: flex;
+  gap: 8px;
+}
+
+.field__row .btn {
+  flex: 1;
 }
 
 .hint {

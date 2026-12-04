@@ -48,7 +48,7 @@ onMounted(async () => {
           @click="store.openModal('wifi')"
         >
           <PixelIcon name="wifi" :size="15" />
-          打开 WiFi 配置
+          打开网络配置
         </button>
         <button
           class="btn btn--block"

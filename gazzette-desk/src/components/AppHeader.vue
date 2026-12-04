@@ -62,18 +62,17 @@ async function onPush() {
         }}</span>
       </button>
 
-      <!-- 后端服务地址: 显眼入口, 未配置时警示 -->
+      <!-- 网络配置（含 WiFi + 后端服务地址）：未配置后端时高亮警示 -->
       <button
-        class="btn btn--sm btn--ghost btn--backend"
-        :class="{ 'btn--warn': !appConfig.backendUrl }"
+        class="btn btn--sm"
+        :class="appConfig.backendUrl ? 'btn--ghost' : 'btn--warn'"
         type="button"
-        :title="appConfig.backendUrl || '尚未配置后端地址，点击设置'"
-        @click="store.openModal('backend')"
+        :title="appConfig.backendUrl || '尚未配置后端地址，点击打开网络配置'"
+        @click="store.openModal('wifi')"
       >
-        <PixelIcon name="plug" :size="14" />
-        {{ appConfig.backendUrl || '后端未配置' }}
+        <PixelIcon :name="appConfig.backendUrl ? 'wifi' : 'plug'" :size="14" />
+        {{ appConfig.backendUrl ? '网络配置' : '网络配置！' }}
       </button>
-
       <button
         class="btn btn--ghost btn--sm"
         @click="store.openModal('settings')"
@@ -89,7 +88,7 @@ async function onPush() {
 
       <button class="btn btn--ghost btn--sm" @click="store.openModal('wifi')">
         <PixelIcon name="wifi" :size="14" />
-        WiFi 配置
+        网络配置
       </button>
       <button class="btn btn--ghost btn--sm" @click="store.openModal('export')">
         <PixelIcon name="download" :size="14" />
@@ -196,17 +195,7 @@ async function onPush() {
   background: var(--accent);
 }
 
-/* 后端地址按钮 */
-.btn--backend {
-  max-width: 240px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
+/* 网络配置按钮 */
 .btn--warn {
   border-color: var(--accent);
   color: var(--accent);
@@ -258,10 +247,6 @@ async function onPush() {
 
   .status {
     padding: 0 8px;
-  }
-
-  .btn--backend {
-    max-width: 120px;
   }
 }
 </style>

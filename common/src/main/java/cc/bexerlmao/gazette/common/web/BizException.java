@@ -1,6 +1,9 @@
 package cc.bexerlmao.gazette.common.web;
 
+import lombok.Getter;
+
 /** 业务异常：由 GlobalExceptionHandler 统一转为 R.fail。 */
+@Getter
 public class BizException extends RuntimeException {
 
     private final int code;
@@ -14,7 +17,4 @@ public class BizException extends RuntimeException {
         this.code = code;
     }
 
-    public int getCode() {
-        return code;
-    }
 }

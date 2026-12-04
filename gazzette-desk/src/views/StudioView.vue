@@ -5,7 +5,6 @@ import ExportModal from '@/components/ExportModal.vue'
 import SettingsModal from '@/components/SettingsModal.vue'
 import DataSourceModal from '@/components/DataSourceModal.vue'
 import WifiModal from '@/components/WifiModal.vue'
-import BackendModal from '@/components/BackendModal.vue'
 import { useDisplayStore } from '@/stores/display'
 
 const store = useDisplayStore()
@@ -20,7 +19,6 @@ const store = useDisplayStore()
   </Transition>
 
   <WifiModal v-if="store.activeModal === 'wifi'" />
-  <BackendModal v-if="store.activeModal === 'backend'" />
   <ExportModal v-if="store.activeModal === 'export'" />
   <SettingsModal v-if="store.activeModal === 'settings'" />
   <DataSourceModal v-if="store.activeModal === 'datasource'" />

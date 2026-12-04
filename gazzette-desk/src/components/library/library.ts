@@ -11,6 +11,7 @@
 
 import { useDisplayStore } from '@/stores/display'
 import { ensureFontLoaded, textToBuffer } from './font'
+import { compactNum, microToBuffer } from './micro-font'
 import { resolveTemplate } from './variables'
 
 export type LibKind = 'text' | 'datetime' | 'icon' | 'qr' | 'line' | 'rect' | 'chart' | 'pie'
@@ -127,12 +128,19 @@ export const BUILTIN_COMPONENTS: LibComponent[] = [
   {
     id: 'chart',
     name: '折线图',
-    desc: '序列数据图（画布上为样例曲线，云端按数据集栅格化）',
+    desc: '序列数据图（画布上为样例曲线，云端按数据集栅格化；标题/轴含义/点标注可配）',
     icon: 'screen',
-    w: 48,
-    h: 24,
+    w: 120,
+    h: 72,
     kind: 'chart',
-    attrs: {},
+    attrs: {
+      title: '折线图',
+      'title-pos': 'top',
+      'x-label': '月份',
+      'y-label': 'tokens',
+      'x-ticks': '1',
+      'point-labels': '3',
+    },
   },
 ]
 
@@ -221,6 +229,36 @@ function drawComponent(ctx: CanvasRenderingContext2D, comp: LibComponent) {
     }
   }
 
+  /**
+   * 主字库 1x 点阵绘制（不缩放，align：L 左对齐 / R 右对齐；ox 为左/右端，oy 为顶端）。
+   * 图表文字只用 1x，预览与云端渲染完全一致，任何尺寸不发糊。
+   */
+  const drawPx = (text: string, ox: number, oy: number, align: 'L' | 'R') => {
+    const buf = textToBuffer(text)
+    if (!buf.width || !buf.height) return
+    const px = align === 'R' ? ox - buf.width : ox
+    for (let y = 0; y < buf.height; y++) {
+      const row = buf.rows[y]
+      for (let x = 0; x < buf.width; x++) {
+        if (row[x] === '#') ctx.fillRect(px + x, oy + y, 1, 1)
+      }
+    }
+  }
+
+  /** 3x5 微字库数字绘制（align：L / R / C 居中） */
+  const drawMicro = (text: string, ox: number, oy: number, align: 'L' | 'R' | 'C') => {
+    const buf = microToBuffer(text)
+    if (!buf.width) return
+    const px =
+      align === 'R' ? ox - buf.width : align === 'C' ? ox - Math.floor(buf.width / 2) : ox
+    for (let y = 0; y < buf.height; y++) {
+      const row = buf.rows[y]
+      for (let x = 0; x < buf.width; x++) {
+        if (row[x] === '#') ctx.fillRect(px + x, oy + y, 1, 1)
+      }
+    }
+  }
+
   switch (comp.kind) {
     case 'text':
       // {变量} 在设计视图展示为虚拟示例内容，编辑态保留变量写法
@@ -261,56 +299,82 @@ function drawComponent(ctx: CanvasRenderingContext2D, comp: LibComponent) {
       break
     }
     case 'chart': {
-      // 虚拟样例（云端按数据集真实渲染，同一版式）：无外框，标题居左 + y-max 右上，
-      // 虚线网格 + 实线基线；无面积填充；线条颜色可配（attrs.color = black/red）。
-      // 文字按 1x 点阵排布，放不下自动降级（去标题→去刻度→纯图形），
-      // 整体按 1x 设计稿的整数倍 s 放大（与文本组件相同的缩放限制），任何尺寸不发糊。
+      // 折线图（云端按数据集真实渲染，两端同一版式；文字一律 1x 点阵，预览=设备效果且不发糊）：
+      // - 顶行：标题(左，主字库) + y 轴含义(右，主字库) + y 上限(右端，3x5 微字库)；
+      // - 绘图区：虚线网格 + 实线基线 + 折线 + 2x2 数据点；点标注按 point-labels 画 token 用量；
+      // - 底行：x 轴含义(左，主字库) + 刻度(微字库，对齐数据点；标明含义后去「月」) + y 下限(右端)；
+      // - 标题位置 title-pos=top/bottom（用户可选，bottom 时画在底行下方）；
+      // - 太矮/太窄时自动降级：去标题 → 去轴含义/刻度 → 只留上下限 → 纯图形。
       const ink = comp.attrs.color === 'red' ? '#e4574c' : '#000000'
-      const d = chartDesignSize(comp)
-      const s = Math.floor(Math.min(w / d.w, h / d.h))
-      const degrade = s < 1 // 框比 1x 设计稿还小：只保留图形，不画文字
+      const series = [3, 5, 4, 7, 6, 9, 8, 11, 10, 13]
+      const yMax = Math.max(...series)
+      const yMin = Math.min(...series)
+      const yMaxS = compactNum(yMax)
+      const yMinS = compactNum(yMin)
 
-      const titleBuf = !degrade && comp.attrs.title ? textToBuffer(String(comp.attrs.title)) : null
-      const ymaxBuf = degrade ? null : textToBuffer('12.5k')
-      const bottomTexts = degrade
-        ? []
-        : comp.attrs['x-ticks']
-          ? ['1月', '6月', '12月']
-          : comp.attrs['x-label']
-            ? [String(comp.attrs['x-label'])]
-            : []
-      const bottomBufs = bottomTexts.map((t) => textToBuffer(t))
+      const titleRaw = comp.attrs.title ? String(comp.attrs.title) : null
+      const hasXLabel = !!comp.attrs['x-label']
+      const titleBottom = comp.attrs['title-pos'] === 'bottom'
+      const MH = 5
 
-      const topBand = titleBuf || ymaxBuf ? Math.max(titleBuf?.height ?? 0, ymaxBuf?.height ?? 0) * s : 0
-      const bottomBand = bottomBufs.length ? Math.max(...bottomBufs.map((b) => b.height)) * s : 0
-      const plotTop = topBand + 1
-      const plotBottom = h - 1 - bottomBand
+      let titleBuf = titleRaw ? textToBuffer(titleRaw) : null
+      let xlBuf = hasXLabel ? textToBuffer(String(comp.attrs['x-label'])) : null
+      let ylBuf = comp.attrs['y-label'] ? textToBuffer(String(comp.attrs['y-label'])) : null
+
+      // 标题太宽放不下 → 去标题（绝不缩小，避免发糊）
+      if (titleBuf && !titleBottom) {
+        const rightW = microToBuffer(yMaxS).width + 2 + (ylBuf?.width ?? 0)
+        if (titleBuf.width > w - rightW - 4) titleBuf = null
+      }
+      const titleH = titleBuf?.height ?? 0
+      let topBand = Math.max(titleBottom ? 0 : titleH, ylBuf?.height ?? 0, MH)
+      let bottomBand = Math.max(xlBuf?.height ?? 0, MH)
+      let titleBottomH = titleBottom && titleBuf ? titleH : 0
+      let plotTop = topBand + 1
+      let plotBottom = h - 1 - bottomBand - titleBottomH
+      if (plotBottom - plotTop < 4) {
+        // 太矮：去标题/轴含义，仅保留上下限（微字库）；再不够则纯图形
+        titleBuf = null
+        xlBuf = null
+        ylBuf = null
+        topBand = MH
+        bottomBand = MH
+        titleBottomH = 0
+        plotTop = topBand + 1
+        plotBottom = h - 1 - bottomBand
+        if (plotBottom - plotTop < 4) {
+          topBand = 0
+          bottomBand = 0
+          plotTop = 1
+          plotBottom = h - 1
+        }
+      }
       const plotH = plotBottom - plotTop
-      if (plotH < 3) break
 
-      // 顶部：标题居左 + y-max 右上（区域按 s 倍给足，点阵按能容纳的整数倍渲染）
-      const ymaxW = ymaxBuf?.width ?? 0
-      if (titleBuf) drawText(String(comp.attrs.title), 0, 0, Math.max(20, w - ymaxW * s - 4), topBand)
-      if (ymaxBuf) drawText('12.5k', Math.max(0, w - ymaxW * s), 0, Math.max(ymaxW * s, 12), topBand)
+      // 顶行：标题(左) + y 轴含义与上限(右，底线对齐)
+      if (!titleBottom && titleBuf) drawPx(titleRaw!, 0, topBand - titleH, 'L')
+      if (ylBuf)
+        drawPx(
+          String(comp.attrs['y-label']),
+          w - microToBuffer(yMaxS).width - 2 - ylBuf.width,
+          topBand - ylBuf.height,
+          'L',
+        )
+      drawMicro(yMaxS, w, topBand - MH, 'R')
 
-      // 水平虚线网格：25%/50%/75%，折线起伏更易读
+      // 水平虚线网格 + 底部实线基线
       const fr = plotH >= 16 ? [0.25, 0.5, 0.75] : [0.5]
       for (const f of fr) {
         const gy = plotTop + Math.round(plotH * f)
         for (let px = 0; px < w; px += 2) ctx.fillRect(px, gy, 1, 1)
       }
-      // 底部实线基线
       ctx.fillRect(0, plotBottom, w, 1)
 
-      const series = [3, 5, 4, 7, 6, 9, 8, 11, 10, 13]
-      // 左右留白收紧（2px × s），折线尽量占满宽度，起伏更明显
-      const pad = Math.max(2, 2 * Math.max(1, s))
-      const max = Math.max(...series)
-      const min = Math.min(...series)
-      const span = Math.max(1, max - min)
+      // 折线 + 2x2 数据点
+      const pad = 2
+      const span = Math.max(1, yMax - yMin)
       const px_ = (i: number) => pad + (i * (w - pad * 2)) / (series.length - 1)
-      const py_ = (v: number) => plotTop + (1 - (v - min) / span) * (plotH - 2)
-      // 折线 + 数据点（颜色可配置，无面积填充）
+      const py_ = (v: number) => plotTop + (1 - (v - yMin) / span) * (plotH - 2)
       ctx.strokeStyle = ink
       ctx.fillStyle = ink
       ctx.beginPath()
@@ -321,38 +385,164 @@ function drawComponent(ctx: CanvasRenderingContext2D, comp: LibComponent) {
         else ctx.lineTo(x_, y_)
       })
       ctx.stroke()
-      const dot = Math.max(2, Math.min(4, (degrade ? 1 : s) + 1))
-      series.forEach((v, i) =>
-        ctx.fillRect(Math.round(px_(i)) - dot / 2, Math.round(py_(v)) - dot / 2, dot, dot),
-      )
+      series.forEach((v, i) => ctx.fillRect(Math.round(px_(i)) - 1, Math.round(py_(v)) - 1, 2, 2))
 
-      // 底部刻度（1x 以上才画，点阵完整清晰）
-      if (bottomTexts.length) {
-        const n = bottomTexts.length
-        bottomTexts.forEach((lb, i) =>
-          drawText(lb, Math.round((i * w) / n) + 1, plotBottom + 1, Math.floor(w / n) - 2, bottomBand),
-        )
+      // 点标注（token 用量）：none / 每 3 个点 / 每个点；过密自动抽稀
+      const pl = comp.attrs['point-labels'] ?? 'none'
+      if (pl !== 'none') {
+        const step0 = pl === 'all' ? 1 : 3
+        const need = microToBuffer(yMaxS).width + 3
+        const gap = (w - pad * 2) / (series.length - 1)
+        let step = step0
+        while (step * gap < need && step + step0 <= series.length) step += step0
+        for (let i = 0; i < series.length; i += step) {
+          drawMicro(
+            compactNum(series[i]),
+            Math.round(px_(i)),
+            Math.round(py_(series[i])) - MH - 2,
+            'C',
+          )
+        }
       }
+
+      // 底行：x 轴含义(左) + 刻度(微字库，对齐数据点，避开两端) + y 下限(右)
+      const bandTop = plotBottom + 2
+      if (xlBuf) drawPx(String(comp.attrs['x-label']), 0, bandTop + bottomBand - xlBuf.height, 'L')
+      const hasTicks = !!comp.attrs['x-ticks']
+      const ticks = hasTicks ? (hasXLabel ? ['1', '6', '12'] : ['1月', '6月', '12月']) : []
+      if (ticks.length) {
+        const leftEdge = xlBuf ? xlBuf.width + 4 : 0
+        const rightEdge = w - microToBuffer(yMinS).width - 4
+        if (rightEdge - leftEdge > 10) {
+          ticks.forEach((t, i) => {
+            const idx = Math.round((i * (series.length - 1)) / (ticks.length - 1))
+            const bx = Math.round(px_(idx))
+            const tW = microToBuffer(t).width
+            const lx = Math.max(leftEdge + tW / 2, Math.min(bx, rightEdge - tW / 2))
+            drawMicro(t, Math.round(lx), bandTop + bottomBand - MH, 'C')
+          })
+        }
+      }
+      drawMicro(yMinS, w, bandTop + bottomBand - MH, 'R')
+
+      // 标题在下：单独一行
+      if (titleBottom && titleBuf) drawPx(titleRaw!, 0, h - titleH, 'L')
       break
     }
     case 'pie': {
-      // 虚拟样例饼图（云端按数据集真实渲染）：可编辑标题 + 圆；线条颜色可配
-      const title = comp.attrs.title
+      // 饼图（云端按数据集真实渲染，两端同一版式；文字一律 1x 点阵 → 不发糊）：
+      // - 标题固定顶部：主字库 1x + 下划线（放不下自动去标题，绝不分数缩放）；
+      // - 圆环设计：扇区填充 + 内圈挖空，扇区间 2° 白隙；
+      // - 占比 ≥12% 的扇区在圆外用微字库标百分比：左右分侧 + 垂直错开 + 引线连到扇区，
+      //   字不重叠、不压进扇区；
+      // - 组件太小放不下标注 → 只画圆环；全零/空缺 → 外圈 + 「无数据」。
+      const ink = comp.attrs.color === 'red' ? '#e4574c' : '#000000'
+      const values = [6, 3, 2]
+      const total = values.reduce((a, b) => a + b, 0)
+
+      const titleRaw = comp.attrs.title ? String(comp.attrs.title) : null
+      let titleBuf = titleRaw ? textToBuffer(titleRaw) : null
+      if (titleBuf && titleBuf.width > w) titleBuf = null // 太宽 → 去标题
       let cy0 = 0
-      if (title) {
-        const th = Math.max(6, Math.round(h * 0.3))
-        drawText(title, 0, 0, w, th)
-        ctx.fillRect(0, th - 1, w, 1)
-        cy0 = th
+      if (titleBuf && titleRaw) {
+        drawPx(titleRaw, 0, 0, 'L')
+        ctx.fillRect(0, titleBuf.height, w, 1) // 下划线
+        cy0 = titleBuf.height + 1
       }
-      const bh = h - cy0
+      const areaH = h - cy0
+      const MARGIN = microToBuffer('100%').width + 10
+      // 半径：左右需留标注边距，上下只需 2px（标注沿左右两侧分布）
+      let r = Math.max(4, Math.min(Math.floor(w / 2) - MARGIN, Math.floor(areaH / 2) - 2))
+      const labelsOn = r >= 8
+      if (!labelsOn) r = Math.max(2, Math.floor(Math.min(w, areaH) / 2) - 1)
       const cx = w / 2
-      const cy = cy0 + bh / 2
-      const r = Math.max(2, Math.min(w, bh) / 2 - 1)
-      ctx.strokeStyle = comp.attrs.color === 'red' ? '#e4574c' : '#000000'
+      const cy = cy0 + areaH / 2
+      const ring = Math.max(3, Math.round(r / 3))
+      const r0 = Math.max(1, r - ring)
+
+      // 扇区：从 12 点方向顺时针，2° 白隙（与云端 fillArc 同一方向）
+      ctx.fillStyle = ink
+      let ang = 0
+      for (const v of values) {
+        const sweep = (v / total) * 360
+        if (sweep >= 3) {
+          ctx.beginPath()
+          ctx.moveTo(cx, cy)
+          ctx.arc(
+            cx,
+            cy,
+            r,
+            ((ang - 90 + 1) * Math.PI) / 180,
+            ((ang - 90 + sweep - 1) * Math.PI) / 180,
+          )
+          ctx.closePath()
+          ctx.fill()
+        }
+        ang += sweep
+      }
+      // 内圈挖空成环（白 = 透明格，设备上即白底）+ 内外圈描边
+      ctx.fillStyle = '#ffffff'
+      ctx.beginPath()
+      ctx.arc(cx, cy, r0, 0, Math.PI * 2)
+      ctx.fill()
+      ctx.strokeStyle = ink
+      ctx.lineWidth = 1
       ctx.beginPath()
       ctx.arc(cx, cy, r, 0, Math.PI * 2)
       ctx.stroke()
+      ctx.beginPath()
+      ctx.arc(cx, cy, r0, 0, Math.PI * 2)
+      ctx.stroke()
+
+      if (!labelsOn) break
+
+      // 圆外百分比标注（微字库）：左右分侧 + 同侧垂直错开，引线连到扇区中点
+      const labeled: { mid: number; text: string }[] = []
+      ang = 0
+      for (const v of values) {
+        const sweep = (v / total) * 360
+        if (v / total >= 0.12) {
+          labeled.push({
+            mid: ((ang + sweep / 2) * Math.PI) / 180,
+            text: Math.round((v / total) * 100) + '%',
+          })
+        }
+        ang += sweep
+      }
+      const lineH = 5 + 2
+      const side: number[] = labeled.map((l) => (Math.sin(l.mid) >= 0 ? 1 : 0))
+      const prefY = labeled.map(
+        (l) => cy - Math.cos(l.mid) * (r + 3) - lineH / 2,
+      )
+      for (const s of [1, 0]) {
+        const list = labeled.map((_, i) => i).filter((i) => side[i] === s)
+        list.sort((a, b) => prefY[a] - prefY[b])
+        let prevBottom = cy0 - 1
+        for (const i of list) {
+          let top = Math.max(prefY[i], prevBottom + 1)
+          top = Math.min(top, cy0 + areaH - lineH)
+          prefY[i] = top
+          prevBottom = top + lineH - 1
+        }
+      }
+      labeled.forEach((l, i) => {
+        const yc = prefY[i] + Math.floor(5 / 2)
+        const ex = side[i] ? cx + r + 2 : cx - r - 2
+        const x0 = Math.round(cx + Math.sin(l.mid) * r)
+        const y0 = Math.round(cy - Math.cos(l.mid) * r)
+        ctx.fillStyle = ink // 内圈挖空后 fillStyle 变白，引线前恢复墨水色
+        // 引线：逐点描画（避免 canvas 抗锯齿灰阶）
+        const steps = Math.max(Math.abs(ex - x0), Math.abs(yc - y0), 1)
+        for (let t = 0; t <= steps; t++) {
+          ctx.fillRect(
+            Math.round(x0 + ((ex - x0) * t) / steps),
+            Math.round(y0 + ((yc - y0) * t) / steps),
+            1,
+            1,
+          )
+        }
+        drawMicro(l.text, side[i] ? ex + 3 : ex - 3, prefY[i], side[i] ? 'L' : 'R')
+      })
       break
     }
     case 'qr': {
@@ -461,8 +651,8 @@ export async function placeComponent(comp: LibComponent, ox: number, oy: number)
       w = Math.min(size.w * s + 2, store.width)
       h = Math.min(size.h * s + 2, store.height)
     }
-  } else if (comp.kind === 'chart') {
-    const d = chartDesignSize(comp)
+  } else if (comp.kind === 'chart' || comp.kind === 'pie') {
+    const d = comp.kind === 'pie' ? pieDesignSize(comp) : chartDesignSize(comp)
     w = Math.min(Math.max(4, d.w), store.width)
     h = Math.min(Math.max(4, d.h), store.height)
   }
@@ -499,33 +689,50 @@ export function fitPlacedText(pc: PlacedComponent) {
 }
 
 /**
- * 图表 1x 设计稿尺寸：文字（标题/y-max/刻度）固定 1x 点阵高度，
- * 绘图区优先保底 PLOT_MIN，避免文字占比过大导致折线起伏不明显。
- * 图表缩放与文本一样按整数倍限制（1x 设计稿的 s 倍），保证文字与线条不发糊。
+ * 折线图 1x 最小尺寸：顶行/底行文字（主字库 1x + 微字库数字）放得下 + 绘图区保底 CHART_PLOT_MIN。
+ * 文字一律 1x 不缩放（预览=设备效果），框更小时自动降级（去标题/轴含义→纯图形）。
  */
 const CHART_PLOT_MIN = 36
 
 export function chartDesignSize(comp: LibComponent): { w: number; h: number } {
   const titleBuf = comp.attrs.title ? textToBuffer(String(comp.attrs.title)) : null
-  const ymaxBuf = textToBuffer('12.5k')
-  const bottoms = comp.attrs['x-ticks']
-    ? ['1月', '6月', '12月']
-    : comp.attrs['x-label']
-      ? [String(comp.attrs['x-label'])]
-      : []
-  const bottomBufs = bottoms.map((t) => textToBuffer(t))
-  const topH = Math.max(titleBuf?.height ?? 0, ymaxBuf.height)
-  const bottomH = bottomBufs.length ? Math.max(...bottomBufs.map((b) => b.height)) : 0
-  const tickW = bottomBufs.reduce((a, b) => a + b.width + 6, -6)
-  const w0 = Math.max(40, (titleBuf?.width ?? 0) + ymaxBuf.width + 10, tickW + 4)
-  return { w: Math.ceil(w0), h: topH + CHART_PLOT_MIN + bottomH }
+  const ylBuf = comp.attrs['y-label'] ? textToBuffer(String(comp.attrs['y-label'])) : null
+  const xlBuf = comp.attrs['x-label'] ? textToBuffer(String(comp.attrs['x-label'])) : null
+  const MH = 5
+  const titleBottom = comp.attrs['title-pos'] === 'bottom'
+  const yMaxW = microToBuffer('12.5k').width
+  const topBand = Math.max(titleBottom ? 0 : (titleBuf?.height ?? 0), ylBuf?.height ?? 0, MH)
+  const bottomBand = Math.max(xlBuf?.height ?? 0, MH)
+  const titleBottomH = titleBottom && titleBuf ? titleBuf.height : 0
+  const tickW = comp.attrs['x-ticks']
+    ? microToBuffer('1').width + 4 + microToBuffer('6').width + 4 + microToBuffer('12').width
+    : 0
+  const wTop =
+    (titleBottom ? 0 : (titleBuf?.width ?? 0)) +
+    (ylBuf ? ylBuf.width + 2 + yMaxW : yMaxW) +
+    8
+  const wBottom = (xlBuf ? xlBuf.width + 4 : 0) + tickW + 4 + yMaxW
+  return {
+    w: Math.max(48, Math.ceil(wTop), Math.ceil(wBottom)),
+    h: topBand + 1 + CHART_PLOT_MIN + 1 + bottomBand + titleBottomH,
+  }
+}
+
+/** 饼图 1x 最小尺寸：标题行 + 圆环（左右留百分比标注 + 引线的边距） */
+const PIE_R = 20
+
+export function pieDesignSize(comp: LibComponent): { w: number; h: number } {
+  const titleBuf = comp.attrs.title ? textToBuffer(String(comp.attrs.title)) : null
+  const titleH = titleBuf ? titleBuf.height + 1 : 0
+  const labelMargin = microToBuffer('100%').width + 10
+  return { w: 2 * (PIE_R + labelMargin), h: titleH + 2 * (PIE_R + 2) }
 }
 
 /** 图表放置组件：框小于 1x 设计稿时扩大到 1x（避免文字降级发糊） */
 export function fitPlacedChart(pc: PlacedComponent) {
   const store = useDisplayStore()
-  if (pc.comp.kind !== 'chart') return
-  const d = chartDesignSize(pc.comp)
+  if (pc.comp.kind !== 'chart' && pc.comp.kind !== 'pie') return
+  const d = pc.comp.kind === 'pie' ? pieDesignSize(pc.comp) : chartDesignSize(pc.comp)
   if (pc.w < d.w || pc.h < d.h) {
     pc.w = Math.min(Math.max(4, d.w), store.width - pc.x)
     pc.h = Math.min(Math.max(4, d.h), store.height - pc.y)

@@ -8,7 +8,14 @@ import { useTokenUsageStore, type TokenProvider } from '@/stores/token-usage'
 /** 组件依赖的数据源标识：glm / deepseek（两家完全分开，无融合） */
 type ProviderId = TokenProvider
 import { ensureFontLoaded } from './font'
-import { placeComponent, renderToCells, textContentSize, type LibComponent } from './library'
+import {
+  chartDesignSize,
+  pieDesignSize,
+  placeComponent,
+  renderToCells,
+  textContentSize,
+  type LibComponent,
+} from './library'
 
 const props = defineProps<{ comp: LibComponent }>()
 const emit = defineEmits<{ close: [] }>()
@@ -20,7 +27,16 @@ const canvasRef = ref<HTMLCanvasElement | null>(null)
 /** 本地可编辑副本：直接改内容不影响组件库定义 */
 const editable = reactive<LibComponent>({
   ...props.comp,
-  attrs: { ...props.comp.attrs },
+  attrs: {
+    ...props.comp.attrs,
+    // 图表默认值：标题在上、点标注每 3 个点
+    ...(['chart', 'pie'].includes(props.comp.kind)
+      ? { 'title-pos': props.comp.attrs['title-pos'] ?? 'top' }
+      : {}),
+    ...(props.comp.kind === 'chart'
+      ? { 'point-labels': props.comp.attrs['point-labels'] ?? '3' }
+      : {}),
+  },
 })
 
 const isText = computed(() => editable.kind === 'text')
@@ -39,8 +55,20 @@ function openDataSource() {
   store.openModal('datasource')
 }
 
-/** 文本/时间内容变化时按内容自适应尺寸（避免点阵被降采样发糊） */
+/** 文本/时间按内容自适应尺寸；图表/饼图按 1x 设计稿取尺寸（保证文字 1x 放得下） */
 function fitContentSize() {
+  if (editable.kind === 'chart') {
+    const d = chartDesignSize(editable)
+    editable.w = Math.min(d.w, store.width)
+    editable.h = Math.min(d.h, store.height)
+    return
+  }
+  if (editable.kind === 'pie') {
+    const d = pieDesignSize(editable)
+    editable.w = Math.min(d.w, store.width)
+    editable.h = Math.min(d.h, store.height)
+    return
+  }
   const size = textContentSize(editable)
   if (!size) return
   editable.w = Math.min(size.w + 2, store.width)
@@ -103,19 +131,31 @@ watch(
   () => [
     editable.template,
     editable.attrs.format,
-    editable.attrs.title,
-    editable.attrs['x-label'],
-    editable.attrs['y-label'],
     editable.w,
     editable.h,
     editable.id,
+    editable.attrs,
   ],
   () => draw(),
-  { flush: 'post' },
+  { deep: true, flush: 'post' },
 )
 watch(
   () => [editable.template, editable.attrs.format],
   () => fitContentSize(),
+)
+// 图表/饼图：标题/轴含义/点标注变化时重算 1x 设计稿尺寸
+watch(
+  () => [
+    editable.attrs.title,
+    editable.attrs['title-pos'],
+    editable.attrs['x-label'],
+    editable.attrs['y-label'],
+    editable.attrs['point-labels'],
+  ],
+  () => {
+    if (isChart.value || isPie.value) fitContentSize()
+  },
+  { flush: 'post' },
 )
 </script>
 
@@ -156,11 +196,20 @@ watch(
         />
       </div>
 
-      <!-- 图表：标题/轴含义（标题可更改，写入 attrs.title，云端渲染时一并绘制） -->
+      <!-- 图表：标题/位置/轴含义/点标注（云端渲染同一版式） -->
       <template v-if="isChart || isPie">
-        <div class="field">
-          <label class="label" for="pv-title">标题</label>
-          <input id="pv-title" v-model="editable.attrs.title" class="input" placeholder="图表标题" />
+        <div class="field-pair">
+          <div class="field">
+            <label class="label" for="pv-title">标题</label>
+            <input id="pv-title" v-model="editable.attrs.title" class="input" placeholder="图表标题" />
+          </div>
+          <div v-if="isChart" class="field">
+            <label class="label" for="pv-titlepos">标题位置</label>
+            <select id="pv-titlepos" v-model="editable.attrs['title-pos']" class="input">
+              <option value="top">顶部</option>
+              <option value="bottom">底部</option>
+            </select>
+          </div>
         </div>
         <div v-if="isChart" class="field-pair">
           <div class="field">
@@ -172,9 +221,17 @@ watch(
             <input id="pv-ylabel" v-model="editable.attrs['y-label']" class="input" placeholder="如：tokens" />
           </div>
         </div>
+        <div v-if="isChart" class="field">
+          <label class="label" for="pv-pointlabels">点标注（具体用量）</label>
+          <select id="pv-pointlabels" v-model="editable.attrs['point-labels']" class="input">
+            <option value="none">不显示</option>
+            <option value="3">每 3 个点标注一次</option>
+            <option value="all">每个点都标注</option>
+          </select>
+        </div>
         <p class="hint">
-          图表同时支持 x-ticks 横轴刻度（指向 *_labels 变量）、图例（legend=1）；
-          数据不足 points 槽位时左对齐留白，空缺月份自动填 0。
+          标明 X 轴含义后刻度自动去掉「月」后缀，改用小一号数字；
+          点标注过密时会自动抽稀；文字一律 1x 点阵渲染，预览与设备效果一致。
         </p>
       </template>
 
