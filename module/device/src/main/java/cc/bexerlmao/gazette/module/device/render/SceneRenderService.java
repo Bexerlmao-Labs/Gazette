@@ -330,16 +330,20 @@ public class SceneRenderService {
 
     /**
      * 图表（折线/柱状）。序列数据点来自数据集数组：
-     * chart x,y,w,h type=line series=a,b [title=] [x-label=] [y-label=] [x-ticks=变量]
-     *   [y-min=] [y-max=] [legend=1] [points=24] [color=black/red]
+     * chart x,y,w,h type=line series=a,b [title=] [title-pos=top/bottom] [x-label=] [y-label=]
+     *   [x-ticks=变量] [y-min=] [y-max=] [points=24] [color=black/red] [point-labels=none/3/all]
      *
-     * 版式（1bpp 友好，去外框，无面积填充）：
-     * - 无外框；顶部一行：标题居左（粗体），右侧紧凑 y-max（可带 y-label，如 "tokens 12.3k"）；
+     * 版式（文字一律 1x 点阵渲染：标题/轴含义走 pixel-font.json 主字库，数字走 3x5 微字库，
+     * 与前端预览 PixelText 同源同版式，不发糊）：
+     * - 顶行：标题(左，主字库) + y 轴含义(右，主字库) + y 上限(右端，微字库)，底线对齐；
      * - 绘图区：水平虚线网格（50%，高度足够时加 25%/75%）+ 底部实线基线；
      * - 折线：1px 折线 + 2x2 数据点方块，序列颜色可配（color=red 时画红色，
      *   设备位图未启用红色通道时自动落回黑色）；
-     * - 底部一行：x-ticks 刻度（最多 4 个均匀取样）或 x-label；右端为 y-min；
-     * - 文字放不下时自动降级：太窄去标题、太矮去底部文字，最小只保留图形；
+     * - 点标注：point-labels=3 每 3 个点 / all 每个点，在数据点上方以微字库标具体用量，过密自动抽稀；
+     * - 底行：x 轴含义(左，主字库) + x-ticks 刻度(微字库，最多 4 个取样、对齐数据点位置；
+     *   标明 x 轴含义后自动去「月」后缀) + y 下限(右端，微字库)；
+     * - 标题位置 title-pos=top（默认，顶行左侧）/ bottom（底行下方）；
+     * - 太矮/太窄时自动降级：去标题 → 去轴含义/刻度 → 只留上下限 → 纯图形；
      * - points=N 时按 N 个槽位布局：数据不足 N 时左对齐、右侧留白（空缺月份等场景）；
      * - title/x-label/y-label 支持 {变量}。
      */
@@ -376,7 +380,7 @@ public class SceneRenderService {
 
         String type = el.attr("type", "line");
         if ("pie".equals(type)) {
-            drawPie(g, el, series);
+            drawPie(g, el, series, data);
             return;
         }
 
@@ -387,145 +391,166 @@ public class SceneRenderService {
         }
 
         int x = el.x(), y = el.y(), w = el.getW(), h = el.getH();
-        g.setColor(BLACK);
-        g.setStroke(new BasicStroke(1));
 
-        Font small = new Font("SansSerif", Font.PLAIN, 10);
-        Font titleFont = new Font("SansSerif", Font.BOLD, 12);
         String title = resolveText(el.attr("title"), data);
         String xLabel = resolveText(el.attr("x-label"), data);
         String yLabel = resolveText(el.attr("y-label"), data);
-        String[] xTicks = readLabels(data, el.attr("x-ticks"));
-
-        // 标题太宽放不下时去标题（避免压缩变形）
-        if (title != null) {
-            g.setFont(titleFont);
-            if (g.getFontMetrics().stringWidth(title) > w) {
-                title = null;
+        String[] tickLabels = readLabels(data, el.attr("x-ticks"));
+        // 标明 x 轴含义后刻度去「月」后缀：轴含义已标注，刻度只留小一号数字
+        if (xLabel != null && !xLabel.isBlank()) {
+            for (int i = 0; i < tickLabels.length; i++) {
+                if (tickLabels[i].endsWith("月")) {
+                    tickLabels[i] = tickLabels[i].substring(0, tickLabels[i].length() - 1);
+                }
             }
         }
-        // 顶部一行：标题（左，粗体）+ y-label 与 y-max（右，紧凑）
-        int topBand = title != null ? 15 : (yLabel != null ? 14 : 11);
-        // 底部一行：刻度/轴标签 + 右端 y-min
-        int bottomBand = (xTicks.length > 0 || xLabel != null) ? 12 : 11;
-        // 太矮时降级：先去底部文字，再必要时去顶部（最小只保留图形）
-        if (h - topBand - bottomBand < 8) {
-            xTicks = new String[0];
-            xLabel = null;
-            bottomBand = 11;
-            if (h - topBand - bottomBand < 8) {
-                title = null;
-                yLabel = null;
+        boolean titleBottom = "bottom".equals(el.attr("title-pos", "top"));
+        String yMaxS = compact(yMax);
+        String yMinS = compact(yMin);
+        int yMaxW = PixelText.microWidth(yMaxS);
+        int yMinW = PixelText.microWidth(yMinS);
+        int MH = 5; // 微字库行高
+
+        // 文字一律 1x 点阵（主字库 + 微字库），与前端预览同一版式，不发糊
+        PixelText.Buf tBuf = title != null ? PixelText.render(title) : null;
+        PixelText.Buf xlBuf = xLabel != null ? PixelText.render(xLabel) : null;
+        PixelText.Buf ylBuf = yLabel != null ? PixelText.render(yLabel) : null;
+        // 标题太宽放不下 → 去标题（绝不缩放，避免发糊）
+        if (tBuf != null && !titleBottom
+                && tBuf.width() > w - yMaxW - 2 - (ylBuf != null ? ylBuf.width() : 0) - 4) {
+            tBuf = null;
+        }
+        int titleH = tBuf != null ? tBuf.height() : 0;
+        int topBand = Math.max(Math.max(titleBottom ? 0 : titleH, ylBuf != null ? ylBuf.height() : 0), MH);
+        int bottomBand = Math.max(xlBuf != null ? xlBuf.height() : 0, MH);
+        int titleBottomH = titleBottom && tBuf != null ? titleH : 0;
+        int plotTop = y + topBand + 1;
+        int plotBottom = y + h - 1 - bottomBand - titleBottomH;
+        if (plotBottom - plotTop < 4) {
+            // 太矮：去标题/轴含义，仅保留上下限（微字库）；再不够则纯图形
+            tBuf = null;
+            xlBuf = null;
+            ylBuf = null;
+            titleBottomH = 0;
+            topBand = MH;
+            bottomBand = MH;
+            plotTop = y + topBand + 1;
+            plotBottom = y + h - 1 - bottomBand;
+            if (plotBottom - plotTop < 4) {
                 topBand = 0;
                 bottomBand = 0;
+                plotTop = y + 1;
+                plotBottom = y + h - 1;
             }
         }
-
-        int plotTop = y + topBand;
-        int plotBottom = y + h - 2 - bottomBand; // 基线画在这里
         int plotH = Math.max(3, plotBottom - plotTop);
-        int plotW = w;
 
-        // 顶部文字
-        g.setFont(title != null ? titleFont : small);
-        FontMetrics topFm = g.getFontMetrics();
-        if (title != null) {
-            g.drawString(title, x, y + topFm.getAscent());
+        g.setColor(BLACK);
+        // 顶行：标题(左) + y 轴含义(右，主字库) + y 上限(右端，微字库)，底线对齐
+        if (!titleBottom && tBuf != null) {
+            PixelText.draw(g, tBuf, x, y + topBand - titleH, 1);
         }
-        g.setFont(small);
-        FontMetrics sfm = g.getFontMetrics();
-        String rightLabel = (yLabel != null ? yLabel + " " : "") + compact(yMax);
-        g.drawString(rightLabel, x + w - sfm.stringWidth(rightLabel), y + sfm.getAscent() + 1);
+        if (ylBuf != null) {
+            PixelText.draw(g, ylBuf, x + w - yMaxW - 2 - ylBuf.width(), y + topBand - ylBuf.height(), 1);
+        }
+        PixelText.drawMicro(g, yMaxS, x + w, y + topBand - MH, 1, 'R');
 
-        // 水平虚线网格：50%；绘图区足够高时再加 25%/75%
-        for (double f : (plotH >= 28 ? new double[]{0.25, 0.5, 0.75} : new double[]{0.5})) {
+        // 水平虚线网格：50%；绘图区足够高时再加 25%/75%；底部实线基线
+        for (double f : (plotH >= 16 ? new double[]{0.25, 0.5, 0.75} : new double[]{0.5})) {
             int gy = plotTop + (int) Math.round(plotH * f);
-            for (int px = x; px < x + plotW; px += 2) {
+            for (int px = x; px < x + w; px += 2) {
                 g.fillRect(px, gy, 1, 1);
             }
         }
-        // 底部实线基线
-        g.fillRect(x, plotBottom, plotW, 1);
+        g.fillRect(x, plotBottom, w, 1);
 
         int count = series.values().iterator().next().length;
         // points=N 槽位布局：数据不足时左对齐、右侧留白
         int slots = points > 0 ? Math.max(points, count) : count;
+        int pad = 2;
         int[] xs = new int[count];
         for (int i = 0; i < count; i++) {
-            xs[i] = slots <= 1 ? x + 1 : x + 1 + Math.round(i * (float) (plotW - 2) / (slots - 1));
+            xs[i] = slots <= 1 ? x + pad : x + pad + Math.round(i * (float) (w - pad * 2) / (slots - 1));
         }
 
         // 序列颜色可配：color=red 时画红色（设备未启用红色通道时量化自动落回黑色）
         Color seriesColor = "red".equalsIgnoreCase(el.attr("color", "black"))
                 ? new Color(0xD03A3A)
                 : BLACK;
-        for (Map.Entry<String, double[]> se : series.entrySet()) {
-            double[] values = se.getValue();
-            int[] ys = new int[count];
-            for (int i = 0; i < values.length; i++) {
-                ys[i] = plotTop + (int) Math.round((yMax - values[i]) / (yMax - yMin) * (plotH - 1));
+        double[] firstValues = series.values().iterator().next();
+        int[] ys = new int[count];
+        for (int i = 0; i < count; i++) {
+            ys[i] = plotTop + (int) Math.round((yMax - firstValues[i]) / (yMax - yMin) * (plotH - 1));
+        }
+        g.setColor(seriesColor);
+        if ("bar".equals(type)) {
+            int barW = Math.max(1, w / Math.max(slots, 1) - 1);
+            for (int i = 0; i < count; i++) {
+                int bx = slots == 1 ? x + pad : x + pad + i * (w - pad * 2) / slots;
+                g.fillRect(bx, ys[i], barW, Math.max(plotBottom - ys[i], 0));
             }
-            if ("bar".equals(type)) {
-                g.setColor(seriesColor);
-                int barW = Math.max(1, plotW / Math.max(slots, 1) - 1);
-                for (int i = 0; i < values.length; i++) {
-                    int bx = slots == 1 ? x + 1 : x + 1 + i * plotW / slots;
-                    int bh = plotBottom - ys[i];
-                    g.fillRect(bx, ys[i], barW, Math.max(bh, 0));
-                }
-            } else {
-                g.setColor(seriesColor);
-                for (int i = 1; i < count; i++) {
-                    g.drawLine(xs[i - 1], ys[i - 1], xs[i], ys[i]);
-                }
-                for (int i = 0; i < count; i++) { // 数据点：2x2 方块
-                    g.fillRect(xs[i] - 1, ys[i] - 1, 2, 2);
-                }
+        } else {
+            for (int i = 1; i < count; i++) {
+                g.drawLine(xs[i - 1], ys[i - 1], xs[i], ys[i]);
+            }
+            for (int i = 0; i < count; i++) { // 数据点：2x2 方块
+                g.fillRect(xs[i] - 1, ys[i] - 1, 2, 2);
             }
         }
 
-        // 底部一行：优先刻度标签（均匀取样），否则轴含义居左；右端固定 y-min
-        g.setFont(small);
+        // 点标注（token 用量）：point-labels = none / 3（每 3 个点）/ all；过密自动抽稀
+        String pl = el.attr("point-labels", "none");
+        if (!"none".equals(pl) && plotH >= 8) {
+            int step0 = "all".equals(pl) ? 1 : 3;
+            int need = yMaxW + 3;
+            int gap = count > 1 ? (w - pad * 2) / (count - 1) : w;
+            int step = step0;
+            while (step * gap < need && step + step0 <= count) {
+                step += step0;
+            }
+            g.setColor(BLACK);
+            for (int i = 0; i < count; i += step) {
+                PixelText.drawMicro(g, compact(firstValues[i]), xs[i], ys[i] - MH - 2, 1, 'C');
+            }
+        }
+
+        // 底行：x 轴含义(左，主字库) + 刻度(微字库，对齐数据点，避开两端) + y 下限(右端)
         g.setColor(BLACK);
-        if (xTicks.length > 0) {
-            int ticks = Math.min(4, xTicks.length);
-            for (int t = 0; t < ticks; t++) {
-                int idx = Math.round(t * (float) (Math.min(count, xTicks.length) - 1) / Math.max(ticks - 1, 1));
-                if (idx >= count) {
-                    continue;
-                }
-                String label = xTicks[idx];
-                int lx = Math.max(x, Math.min(xs[idx] - sfm.stringWidth(label) / 2, x + w - sfm.stringWidth(label)));
-                g.drawString(label, lx, y + h - 2);
-            }
-        } else if (xLabel != null) {
-            g.drawString(xLabel, x, y + h - 2);
+        int bandTop = plotBottom + 2;
+        if (xlBuf != null) {
+            PixelText.draw(g, xlBuf, x, bandTop + bottomBand - xlBuf.height(), 1);
         }
-        String yMinS = compact(yMin);
-        g.drawString(yMinS, x + w - sfm.stringWidth(yMinS), y + h - 2);
-
-        if ("1".equals(el.attr("legend", "0"))) {
-            g.setFont(new Font("SansSerif", Font.PLAIN, 10));
-            FontMetrics fm = g.getFontMetrics();
-            int lx = x + 2, ly = y + h + fm.getAscent() + 2;
-            for (int si = 0; si < seriesNames.length; si++) {
-                String name = seriesNames[si].trim();
-                g.drawRect(lx, ly - fm.getAscent() + 2, 6, 6);
-                if (si % 2 == 1) {
-                    g.fillRect(lx + 1, ly - fm.getAscent() + 3, 4, 4);
+        if (tickLabels.length > 0) {
+            int ticks = Math.min(4, tickLabels.length);
+            int leftEdge = x + (xlBuf != null ? xlBuf.width() + 4 : 0);
+            int rightEdge = x + w - yMinW - 4;
+            if (rightEdge - leftEdge > 10) {
+                for (int t = 0; t < ticks; t++) {
+                    int idx = Math.round(t * (float) (Math.min(count, tickLabels.length) - 1) / Math.max(ticks - 1, 1));
+                    if (idx >= count) {
+                        continue;
+                    }
+                    PixelText.drawMicro(g, tickLabels[idx], xs[idx], bandTop + bottomBand - MH, 1, 'C');
                 }
-                g.drawString(name, lx + 10, ly);
-                lx += 14 + fm.stringWidth(name) + 6;
             }
+        }
+        PixelText.drawMicro(g, yMinS, x + w, bandTop + bottomBand - MH, 1, 'R');
+
+        // 标题在下：单独一行
+        if (titleBottom && tBuf != null) {
+            PixelText.draw(g, tBuf, x, y + h - titleH, 1);
         }
     }
 
     /**
-     * 饼图（type=pie）：所有序列点按总和占比画扇区，1bpp 下用 2° 白色间隔区分相邻扇区。
-     * 占比 ≥12% 的扇区标注百分比；数据全为 0/空缺时画外圈 + "无数据"提示。
+     * 饼图（type=pie）：所有序列点按总和占比画扇区（圆环设计，内圈挖空），1bpp 下用 2° 白隙区分相邻扇区。
+     * 标题固定顶部（主字库 1x + 下划线，太宽自动去标题）；占比 ≥12% 的扇区在圆外用 3x5 微字库
+     * 标百分比：左右分侧、同侧垂直错开，并用引线连到扇区中点，字不重叠也不压进扇区；
+     * 组件太小放不下标注时自动退化为只画圆环。数据全为 0/空缺时画外圈 + “无数据”提示。
      * chart x,y,w,h type=pie series=a,b
      */
-    private void drawPie(Graphics2D g, DslElement el, Map<String, double[]> series) {
+    private void drawPie(Graphics2D g, DslElement el, Map<String, double[]> series, Map<String, Object> data) {
+        int x = el.x(), y = el.y(), w = el.getW(), h = el.getH();
         double total = 0;
         List<Double> values = new ArrayList<>();
         for (double[] s : series.values()) {
@@ -536,42 +561,136 @@ public class SceneRenderService {
                 }
             }
         }
-        int cx = el.x() + el.getW() / 2;
-        int cy = el.y() + el.getH() / 2;
-        int r = Math.max(2, Math.min(el.getW(), el.getH()) / 2 - 1);
         g.setColor(BLACK);
-        g.drawOval(cx - r, cy - r, r * 2, r * 2);
-        Color pieFill = "red".equalsIgnoreCase(el.attr("color", "black")) ? new Color(0xD03A3A) : BLACK;
+        // 标题：主字库 1x + 下划线；太宽放不下 → 去标题（绝不缩放，避免发糊）
+        String title = resolveText(el.attr("title"), data);
+        PixelText.Buf tBuf = title != null ? PixelText.render(title) : null;
+        if (tBuf != null && tBuf.width() > w) {
+            tBuf = null;
+        }
+        int titleH = tBuf != null ? tBuf.height() + 1 : 0;
+        int areaTop = y + titleH;
+        int areaH = Math.max(4, h - titleH);
+        int cx = x + w / 2;
+        int cy = areaTop + areaH / 2;
         if (total <= 0 || values.isEmpty()) {
             // 空缺/全零：外圈 + 提示，而不是整块消失
-            g.setFont(new Font("SansSerif", Font.PLAIN, 10));
-            FontMetrics fm = g.getFontMetrics();
-            String tip = "无数据";
-            g.drawString(tip, cx - fm.stringWidth(tip) / 2, cy + fm.getAscent() / 2);
+            int r0 = Math.max(2, Math.min(w, areaH) / 2 - 1);
+            g.drawOval(cx - r0, cy - r0, r0 * 2, r0 * 2);
+            if (tBuf != null) {
+                PixelText.draw(g, tBuf, x, y, 1);
+                g.fillRect(x, y + tBuf.height(), w, 1);
+            }
+            PixelText.Buf tip = PixelText.render("无数据");
+            if (tip != null) {
+                PixelText.draw(g, tip, cx - tip.width() / 2, cy - tip.height() / 2, 1);
+            }
             return;
         }
-        g.setFont(new Font("SansSerif", Font.PLAIN, 10));
-        FontMetrics fm = g.getFontMetrics();
-        double angle = 0;
+        if (tBuf != null) {
+            PixelText.draw(g, tBuf, x, y, 1);
+            g.fillRect(x, y + tBuf.height(), w, 1);
+        }
+
+        int MARGIN = PixelText.microWidth("100%") + 10; // 百分比标注 + 引线边距
+        // 半径：左右需留标注边距，上下只需 2px（标注沿左右两侧分布）
+        int r = Math.max(4, Math.min(w / 2 - MARGIN, areaH / 2 - 2));
+        boolean labelsOn = r >= 8;
+        if (!labelsOn) {
+            r = Math.max(2, Math.min(w, areaH) / 2 - 1);
+        }
+        int ring = Math.max(3, r / 3);
+        int r0 = Math.max(1, r - ring);
+        Color pieFill = "red".equalsIgnoreCase(el.attr("color", "black")) ? new Color(0xD03A3A) : BLACK;
+
+        // 扇区：从 12 点方向顺时针，2° 白隙；Java fillArc 角逆时针（0=3 点方向）→ φ = 90° − θ − sweep
+        int deg = 0;
+        for (double v : values) {
+            int sweep = (int) Math.round(v / total * 360);
+            if (sweep >= 3) {
+                g.setColor(pieFill);
+                g.fillArc(cx - r, cy - r, r * 2, r * 2, 90 - deg - sweep + 1, sweep - 2);
+            }
+            deg += sweep;
+        }
+        // 内圈挖空成环 + 内外圈描边
+        g.setColor(WHITE);
+        g.fillOval(cx - r0, cy - r0, r0 * 2, r0 * 2);
+        g.setColor(BLACK);
+        g.drawOval(cx - r, cy - r, r * 2, r * 2);
+        g.drawOval(cx - r0, cy - r0, r0 * 2, r0 * 2);
+        if (!labelsOn) {
+            return;
+        }
+
+        // 圆外百分比标注（微字库）：按扇区中点角左右分侧，同侧垂直错开（间隔 ≥ 行高）不重叠
+        List<double[]> labeled = new ArrayList<>(); // {θ（顺时针自 12 点）, pct}
+        List<String> texts = new ArrayList<>();
+        deg = 0;
         for (double v : values) {
             double sweep = v / total * 360;
-            int startDeg = (int) Math.round(angle);
-            int sweepDeg = (int) Math.round(sweep);
-            if (sweepDeg >= 3) {
-                // 留间隔区分扇区；填充颜色可配（color=red）
-                g.setColor(pieFill);
-                g.fillArc(cx - r, cy - r, r * 2, r * 2, startDeg + 1, sweepDeg - 2);
-                g.setColor(BLACK);
+            if (v / total >= 0.12) {
+                labeled.add(new double[]{deg + sweep / 2, v / total});
+                texts.add(Math.round(v / total * 100) + "%");
             }
-            double pct = v / total;
-            if (pct >= 0.12) { // 大扇区标注百分比
-                double mid = Math.toRadians(angle + sweep / 2);
-                int px = cx + (int) Math.round(Math.cos(mid) * r * 0.55);
-                int py = cy - (int) Math.round(Math.sin(mid) * r * 0.55);
-                String label = Math.round(pct * 100) + "%";
-                g.drawString(label, px - fm.stringWidth(label) / 2, py + fm.getAscent() / 2);
+            deg += sweep;
+        }
+        int lineH = 5 + 2;
+        int n = labeled.size();
+        boolean[] right = new boolean[n];
+        int[] labelY = new int[n];
+        for (int i = 0; i < n; i++) {
+            double th = Math.toRadians(labeled.get(i)[0]);
+            right[i] = Math.sin(th) >= 0;
+            // 标签顶端首选：扇区中点在圆外延伸处的 y（屏幕坐标 y = cy − cosθ·r）
+            labelY[i] = (int) Math.round(cy - Math.cos(th) * (r + 3)) - lineH / 2;
+        }
+        for (boolean side : new boolean[]{true, false}) { // 先右侧后左侧
+            List<Integer> sideIdx = new ArrayList<>();
+            for (int i = 0; i < n; i++) {
+                if (right[i] == side) {
+                    sideIdx.add(i);
+                }
             }
-            angle += sweep;
+            sideIdx.sort((a, b) -> labelY[a] - labelY[b]);
+            int prevBottom = areaTop - 1;
+            for (int i : sideIdx) {
+                int top = Math.max(labelY[i], prevBottom + 1); // 向下错开，避免重叠
+                top = Math.min(top, areaTop + areaH - lineH); // 不越出组件底部
+                labelY[i] = top;
+                prevBottom = top + lineH - 1;
+            }
+        }
+        // 引线（逐点描画，1bpp 无抗锯齿）+ 标签
+        for (int i = 0; i < n; i++) {
+            double th = Math.toRadians(labeled.get(i)[0]);
+            String label = texts.get(i);
+            int yc = labelY[i] + 5 / 2;
+            int ex = right[i] ? cx + r + 2 : cx - r - 2; // 引线肘点（圆外 2px）
+            int x0 = cx + (int) Math.round(Math.sin(th) * r);
+            int y0 = cy - (int) Math.round(Math.cos(th) * r);
+            drawLeader(g, x0, y0, ex, yc);
+            if (right[i]) {
+                PixelText.drawMicro(g, label, ex + 3, labelY[i], 1, 'L');
+            } else {
+                PixelText.drawMicro(g, label, ex - 3, labelY[i], 1, 'R');
+            }
+        }
+    }
+
+    /** 引线：逐点描画（1bpp 位图无抗锯齿，与前端预览一致） */
+    private void drawLeader(Graphics2D g, int x0, int y0, int x1, int y1) {
+        int dx = Math.abs(x1 - x0);
+        int dy = Math.abs(y1 - y0);
+        int steps = Math.max(dx, dy);
+        if (steps == 0) {
+            g.fillRect(x0, y0, 1, 1);
+            return;
+        }
+        for (int i = 0; i <= steps; i++) {
+            int px = x0 + Math.round((x1 - x0) * i / (float) steps);
+            int py = y0 + Math.round((y1 - y0) * i / (float) steps);
+            g.fillRect(px, py, 1, 1);
         }
     }
 
