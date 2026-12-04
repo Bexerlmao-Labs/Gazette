@@ -1,0 +1,56 @@
+# ============================================================
+# Gazette-Press Docker Compose（NAS 部署）
+name: gazette
+#
+# 部署位置：NAS /vol1/1000/application/gazette/（本文件 + .env）
+# 静态资源：前端 dist 由 CI 发布到 /vol1/1000/www/gazette-desk/dist，
+#           由 nas-nginx（host 网络）托管（nginx 配置需自行添加）
+#
+# 与 xcto 编排保持一致的约定：
+#   - 复用 NAS 上独立部署的 postgres 容器（外部网络 postgresql-net，
+#     别名 postgres），本编排不再创建数据库容器
+#   - 后端映射 127.0.0.1:8080 供 nas-nginx（host 网络）反代 /api
+#     （8081 已被 xcto-backend 占用）
+#   - 前端不打镜像、不进编排：CI 编译 dist 后直接发布到宿主机 webroot
+#
+# 首次初始化数据库（需手工执行一次）：
+#   docker exec -i postgres psql -U Bexerlmao -d postgres \
+#     -c "CREATE DATABASE gazette OWNER Bexerlmao"
+#   docker exec -i postgres psql -U Bexerlmao -d gazette < sql/xx-init.sql
+#
+# 敏感信息在 /vol1/1000/application/gazette/.env 中配置：
+#   POSTGRES_USER=Bexerlmao
+#   POSTGRES_PASSWORD=xxx
+# ============================================================
+
+services:
+  gazette-backend:
+    # 必须写 TCR 全名：docker compose pull 才能从 TCR 拉取 CI 推送的镜像；
+    # 与 .woodpecker.yml build-push-image 步骤的 BACKEND_IMAGE 保持一致
+    image: ccr.ccs.tencentyun.com/bexerlmao/gazette-press:latest
+    container_name: gazette-backend
+    restart: unless-stopped
+    # 后端不直接暴露公网；nas-nginx（host 网络）按 /api 前缀反代到 127.0.0.1:8080
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      TZ: Asia/Shanghai
+      JAVA_OPTS: "-Xms256m -Xmx512m"
+      SPRING_PROFILES_ACTIVE: prod
+      # postgres = NAS 现有 postgres 容器在 postgresql-net 网络中的别名
+      SPRING_DATASOURCE_URL: jdbc:postgresql://${DB_HOST:-postgres}:5432/${DB_NAME:-gazette}
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER:-Bexerlmao}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env 中配置 POSTGRES_PASSWORD}
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
+    networks:
+      - postgresql-net
+
+# 复用 NAS 上 postgres 容器所在的外部网络（postgres 容器别名 postgres）
+networks:
+  postgresql-net:
+    external: true
+    name: postgresql-net

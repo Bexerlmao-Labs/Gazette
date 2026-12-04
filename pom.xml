@@ -83,9 +83,22 @@
 
     <build>
         <plugins>
+            <!-- 所有产物统一输出到根目录 /target，便于 CI 收集 -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-jar-plugin</artifactId>
+                <configuration>
+                    <outputDirectory>${maven.multiModuleProjectDirectory}/target</outputDirectory>
+                </configuration>
+            </plugin>
+            <!-- 库模块（common/device）没有 main class，默认跳过 repackage；
+                 仅 application 模块通过 <skip>false</skip> 打开 -->
             <plugin>
                 <groupId>org.springframework.boot</groupId>
                 <artifactId>spring-boot-maven-plugin</artifactId>
+                <configuration>
+                    <skip>true</skip>
+                </configuration>
             </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>

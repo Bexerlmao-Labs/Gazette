@@ -56,6 +56,10 @@
             <plugin>
                 <groupId>org.springframework.boot</groupId>
                 <artifactId>spring-boot-maven-plugin</artifactId>
+                <configuration>
+                    <!-- 覆盖父 pom 的 skip=true，只有本模块做 repackage 生成可执行 fat jar -->
+                    <skip>false</skip>
+                </configuration>
             </plugin>
         </plugins>
     </build>
