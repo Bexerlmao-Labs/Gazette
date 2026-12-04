@@ -8,6 +8,7 @@
 
 #include "despi_c02.h"
 #include "bt_config.h"
+#include "boot_screen.h"
 
 #define W  DESPI_C02_WIDTH
 #define H  DESPI_C02_HEIGHT
@@ -21,21 +22,21 @@ void app_main(void)
     despi_c02_init();
     despi_c02_clear();
 
-    /* ---- 2. 【临时】满屏测试页: 检查屏幕实际尺寸/方向 ---- */
-    /* 四象限填色: 左上黑 / 右上红 / 左下白 / 右下红, 验证方向和满屏覆盖 */
-    despi_c02_fill_rect(0, 0,         W / 2, H / 2, DESPI_C02_BLACK);
-    despi_c02_fill_rect(W / 2, 0,     W / 2, H / 2, DESPI_C02_RED);
-    despi_c02_fill_rect(0, H / 2,     W / 2, H / 2, DESPI_C02_WHITE);
-    despi_c02_fill_rect(W / 2, H / 2, W / 2, H / 2, DESPI_C02_RED);
+    /* ---- 2. 默认「未激活」提示页 (位图由 tools/gen_boot_screen.mjs 生成) ---- */
+    /* 外边框 */
+    despi_c02_draw_rect(12, 12, W - 24, H - 24, DESPI_C02_BLACK);
+    despi_c02_draw_rect(16, 16, W - 32, H - 32, DESPI_C02_BLACK);
 
-    /* 最外圈 1px 黑色边框: 紧贴屏幕边缘, 检查有效显示范围 */
-    despi_c02_draw_rect(0, 0, W, H, DESPI_C02_BLACK);
+    /* 标题: 设备未激活 (红色, 居中) */
+    despi_c02_draw_image((W - boot_title_W) / 2, 110,
+                         boot_title_W, boot_title_H, boot_title);
 
-    /* 中心十字线 (白色/黑色区分象限边界) */
-    despi_c02_fill_rect(W / 2 - 1, 0, 2, H, DESPI_C02_WHITE);
-    despi_c02_fill_rect(0, H / 2 - 1, W, 2, DESPI_C02_WHITE);
-    despi_c02_fill_rect(W / 2 - 1, 0, 1, H, DESPI_C02_BLACK);
-    despi_c02_fill_rect(0, H / 2 - 1, W, 1, DESPI_C02_BLACK);
+    /* 副标题: 请连接蓝牙进行激活配置 (黑色, 居中) */
+    despi_c02_draw_image((W - boot_subtitle_W) / 2, 165,
+                         boot_subtitle_W, boot_subtitle_H, boot_subtitle);
+
+    /* 装饰: 标题下红色短横线 */
+    despi_c02_fill_rect(W / 2 - 30, 152, 60, 3, DESPI_C02_RED);
 
     /* ---- 3. 全屏刷新, 之后保持内容等待被配置/推送覆盖 ---- */
     despi_c02_refresh();
