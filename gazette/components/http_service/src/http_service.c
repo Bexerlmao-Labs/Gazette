@@ -13,9 +13,10 @@ static esp_err_t http_event_handler(esp_http_client_event_t *evt)
 
     switch (evt->event_id) {
     case HTTP_EVENT_ON_DATA:
-        if (out_buf && out_buf[0]) {
+        if (out_buf && out_buf[0] && out_buf[1]) {
             char *buf = out_buf[0];
-            size_t *offset = (size_t *)&out_buf[1];
+            /* user_data[1] 存的是指向 offset 变量的指针, 取槽的【值】而非槽地址 */
+            size_t *offset = (size_t *)out_buf[1];
             size_t cap = (size_t)(uintptr_t)out_buf[2];
             size_t copy = evt->data_len;
             if (*offset + copy >= cap) {
