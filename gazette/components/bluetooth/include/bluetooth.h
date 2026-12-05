@@ -18,7 +18,7 @@ extern "C" {
 /* ============================ 配置常量 ============================ */
 
 /** GAP 广播设备名 */
-#define BT_DEVICE_NAME       "PaperDisplay"
+#define BT_DEVICE_NAME       "gazette"
 
 /** 单次回调/发送的最大数据长度(字节, 含'\0') */
 #define BT_MAX_DATA_LEN      512

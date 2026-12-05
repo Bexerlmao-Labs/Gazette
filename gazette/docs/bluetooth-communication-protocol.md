@@ -16,7 +16,7 @@
 
 | 项目 | 值 | 说明 |
 |------|-----|------|
-| 广播设备名 | `PaperDisplay` | `BT_DEVICE_NAME` |
+| 广播设备名 | `gazette` | `BT_DEVICE_NAME` |
 | Service UUID | `6E400001-B5A3-F393-E0A9-E50E24DCCA9E` | NUS，`BT_NUS_SERVICE_UUID` |
 | RX 特征（App → 设备，写） | `6E400002-...` | Write / Write Without Response，`BT_NUS_RX_CHAR_UUID` |
 | TX 特征（设备 → App，Notify） | `6E400003-...` | Notify，需先订阅 CCCD，`BT_NUS_TX_CHAR_UUID` |
@@ -164,7 +164,7 @@
 ```json
 → {"cmd":"info"}
 ← {"cmd":"info","status":"ok",
-   "name":"PaperDisplay","sn":"GAZETTE0001","proto":1,
+   "name":"gazette","sn":"GAZETTE0001","proto":1,
    "fw":"0.1.0","model":"GDEY042Z98",
    "width":400,"height":300}
 ```
@@ -247,8 +247,8 @@
 ## 5. 标准配网交互流程
 
 ```
- App                                设备(PaperDisplay)
-  │  1. 扫描 BLE，按名称 "PaperDisplay"     │
+ App                                设备(gazette)
+  │  1. 扫描 BLE，按名称 "gazette"     │
   │     （可再过滤 NUS Service UUID）过滤    │
   │ ──────────────── 连接 ──────────────→  │
   │  2. 订阅 TX 特征 (6E400003) 的 Notify   │
@@ -266,7 +266,7 @@
 
 ## 6. 用 nRF Connect 手工调试
 
-1. Connect → 找到 `PaperDisplay`。
+1. Connect → 找到 `gazette`。
 2. 展开 NUS 服务，向 **RX (6E400002)** 写入（选 Text 格式）：
    `{"cmd":"wifi_set","ssid":"MyWiFi","pwd":"12345678"}`
 3. 点击 **TX (6E400003)** 的三个向下箭头订阅 Notify，即可看到响应与事件。
