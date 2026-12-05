@@ -78,8 +78,8 @@ static void send_event(const char *event, const char *code, const char *msg,
         cJSON_free(str);
     }
     cJSON_Delete(e);
-    ESP_LOGI(TAG, "event: %s%s%s", event, code ? " code=" : "",
-             code ? code : "");
+    ESP_LOGI(TAG, "event: %s code=%s msg=%s", event, code ? code : "-",
+             msg ? msg : "-");
 }
 
 /* ============================ NVS 哈希缓存 ============================ */
@@ -311,27 +311,31 @@ esp_err_t page_client_pull(void)
 
     /* ---- 6. base64 解码(两段式: 先取所需长度) ---- */
     size_t b64_len = strlen(b64);
-    size_t raw_len = 0;
-    if (mbedtls_base64_decode(NULL, 0, &raw_len,
-                              (const unsigned char *)b64, b64_len) != 0 ||
-        raw_len == 0 || raw_len > MAX_BITMAP_BYTES || raw_len != expect) {
+    if (expect == 0 || expect > MAX_BITMAP_BYTES) {
         char msg[64];
-        snprintf(msg, sizeof(msg), "image len %u != expect %u",
-                 (unsigned)raw_len, (unsigned)expect);
+        snprintf(msg, sizeof(msg), "expect %u > max %u",
+                 (unsigned)expect, (unsigned)MAX_BITMAP_BYTES);
         send_event("pull_failed", ERR_HTTP_PARSE, msg, NULL);
         cJSON_Delete(root);
         return ESP_ERR_INVALID_STATE;
     }
-    uint8_t *bitmap = malloc(raw_len);
+    uint8_t *bitmap = malloc(expect);
     if (!bitmap) {
         send_event("pull_failed", ERR_HTTP_FAIL, "oom for bitmap", NULL);
         cJSON_Delete(root);
         return ESP_ERR_NO_MEM;
     }
-    if (mbedtls_base64_decode(bitmap, raw_len, &raw_len,
-                              (const unsigned char *)b64, b64_len) != 0) {
+    /* 单步解码到 expect 大小的缓冲: 不能用空缓冲探测长度做失败判据,
+     * 那次调用合法时也返回 MBEDTLS_ERR_BASE64_BUFFER_TOO_SMALL(非 0) */
+    size_t raw_len = 0;
+    if (mbedtls_base64_decode(bitmap, expect, &raw_len,
+                              (const unsigned char *)b64, b64_len) != 0 ||
+        raw_len != expect) {
         free(bitmap);
-        send_event("pull_failed", ERR_HTTP_PARSE, "bad base64", NULL);
+        char msg[64];
+        snprintf(msg, sizeof(msg), "image len %u != expect %u",
+                 (unsigned)raw_len, (unsigned)expect);
+        send_event("pull_failed", ERR_HTTP_PARSE, msg, NULL);
         cJSON_Delete(root);
         return ESP_ERR_INVALID_STATE;
     }
