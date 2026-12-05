@@ -164,7 +164,7 @@
 ```json
 → {"cmd":"info"}
 ← {"cmd":"info","status":"ok",
-   "name":"PaperDisplay","proto":1,
+   "name":"PaperDisplay","sn":"GAZETTE0001","proto":1,
    "fw":"0.1.0","model":"GDEY042Z98",
    "width":400,"height":300}
 ```
@@ -172,6 +172,7 @@
 | 字段 | 说明 |
 |------|------|
 | `proto` | 本文档协议版本号，App 据此做兼容判断 |
+| `sn`    | 设备序列号（硬编码在固件 `bt_config.h` 的 `BT_CFG_DEVICE_SN`，App 优先采用） |
 | `fw`    | 固件版本字符串（`esp_app_get_description()`） |
 | `model` | 屏幕型号常量 |
 | `width` / `height` | 屏幕像素尺寸，App 连接后据此自动同步画布尺寸 |
@@ -183,20 +184,43 @@
 前端编辑器（gazzette-desk）通过此命令把「从哪里取画面」告诉设备。
 
 ```json
-→ {"cmd":"server_set", "url":"http://192.168.1.5:8080"}
+→ {"cmd":"server_set", "url":"http://192.168.1.5:8080", "token":"<设备密钥，可选>"}
 ← {"cmd":"server_set","status":"ok"}
 → {"cmd":"server_get"}
-← {"cmd":"server_get","status":"ok","url":"http://192.168.1.5:8080"}
-← {"cmd":"server_get","status":"ok","url":null}      ← 未配置过
+← {"cmd":"server_get","status":"ok","url":"http://192.168.1.5:8080","has_token":true}
+← {"cmd":"server_get","status":"ok","url":null,"has_token":false}      ← 未配置过
 ```
 
 行为约定：
 
 1. `url` 必须以 `http://` 或 `https://` 开头（完整 base 地址，含端口，不以 `/` 结尾也可，设备拼接路径时自动处理）；
-2. 校验通过后先写 NVS 再回 `ok`，失败回 `ERR_NVS`；过长回 `ERR_TOO_LONG`，格式错误回 `ERR_INVALID_ARG`；
-3. `wifi_status` 响应中的 `url` 字段同样可查询当前值。
+2. `token` 可选：后端设备密钥（`deviceKey`），拉取画面接口鉴权用，写入 NVS
+   （namespace `"srv_cfg"`，键 `"token"`），**任何命令不回传明文**，只回 `has_token`；
+3. 校验通过后先写 NVS 再回 `ok`，失败回 `ERR_NVS`；过长回 `ERR_TOO_LONG`，格式错误回 `ERR_INVALID_ARG`；
+4. `wifi_status` 响应中的 `url` 字段同样可查询当前值，`has_token` 表示密钥是否已配置。
 
-### 3.9 预留（暂不实现，App 请勿依赖）
+### 3.9 `pull_now` — 立即从云端拉取画面 ⭐
+
+设备向 `{server}/api/device/display?sn=&key=&hash=` 发起 GET，按后端返回的位图
+（`format: bpp{N}-{msb|lsb}`，像素编码 0=白 1=黑 2=红）展开双平面帧缓冲并刷屏。
+
+```json
+→ {"cmd":"pull_now"}
+← {"cmd":"pull_now","status":"ok"}       ← 仅表示任务已启动
+（异步执行，结果走事件）
+← {"status":"event","event":"page_updated","hash":"ab12.."}
+← {"status":"event","event":"page_unchanged","hash":"ab12.."}      ← 后端 hash 未变化
+← {"status":"event","event":"pull_failed","code":"ERR_NO_SERVER","msg":"..."}
+```
+
+行为约定：
+
+1. 未联网回 `ERR_WIFI_FAIL`；未配后端地址回 `ERR_NO_SERVER`；未配密钥回 `ERR_NO_AUTH`；
+2. 拉取执行中重复调用回 `ERR_BUSY`；结果由 `page_updated` / `page_unchanged` / `pull_failed` 事件上报；
+3. 拉取成功后设备记 NVS 保存 hash，下次请求自动带上，后端未变化时免传输；
+4. 设备在 `wifi_connected` 事件后会自动触发一次拉取（无需 App 发 `pull_now`）。
+
+### 3.10 预留（暂不实现，App 请勿依赖）
 
 - `wifi_scan` — 扫描周围 AP 列表（e-paper 低功耗场景下收益低，暂缓）。
 - `ota_begin` / `ota_data` / `ota_end` — 蓝牙 OTA 升级，另行文档约定。
@@ -217,6 +241,8 @@
 | `ERR_WIFI_TIMEOUT` | 连接超时 | 密码错误重试后仍未连上 |
 | `ERR_WIFI_FAIL`    | 连接失败（密码错/AP 不存在） | 见 `msg` |
 | `ERR_BUSY`         | 设备忙（如正在刷新 e-paper / 正在连接中） | 稍后重试 |
+| `ERR_NO_SERVER`    | 未配置后端服务地址 | 未 `server_set` 就 `pull_now` |
+| `ERR_NO_AUTH`      | 未配置设备密钥 | `server_set` 未带 `token` 就 `pull_now` |
 
 ## 5. 标准配网交互流程
 

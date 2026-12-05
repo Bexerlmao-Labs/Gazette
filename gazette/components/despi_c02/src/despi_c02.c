@@ -375,3 +375,14 @@ void despi_c02_draw_image(int x, int y, int w, int h, const uint8_t *data) {
         }
     }
 }
+
+void despi_c02_write_planes(const uint8_t *bw_plane, const uint8_t *red_plane) {
+    if (!g.init || !g.fb || !bw_plane) return;
+
+    memcpy(g.fb, bw_plane, PLANE_SIZE);
+    if (red_plane) {
+        memcpy(g.fb + PLANE_SIZE, red_plane, PLANE_SIZE);
+    } else {
+        memset(g.fb + PLANE_SIZE, 0, PLANE_SIZE);   /* 无红色层: 清零 */
+    }
+}

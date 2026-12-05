@@ -7,12 +7,16 @@
 #ifndef GAZETTE_BT_CONFIG_H
 #define GAZETTE_BT_CONFIG_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include "esp_err.h"
 
 /** 屏幕尺寸(info 命令回传给前端, 与 despi_c02 面板 GDEY042Z98 一致) */
 #define BT_CFG_SCREEN_WIDTH     400
 #define BT_CFG_SCREEN_HEIGHT    300
+
+/** 设备序列号(死在代码里, info 命令回传 + 后端拉取画面鉴权用) */
+#define BT_CFG_DEVICE_SN        "GAZETTE0001"
 
 #ifdef __cplusplus
 extern "C" {
@@ -50,6 +54,17 @@ bool bt_config_is_connecting(void);
  * @return true 已配置且写入成功; false 未配置
  */
 bool bt_config_get_server_url(char *buf, size_t buf_len);
+
+/**
+ * @brief 读取设备序列号(固定值 BT_CFG_DEVICE_SN)
+ */
+void bt_config_get_device_sn(char *buf, size_t buf_len);
+
+/**
+ * @brief 读取设备密钥(server_set 命令的 token 字段写入, NVS 持久化)
+ * @return true 已配置且写入成功; false 未配置
+ */
+bool bt_config_get_device_key(char *buf, size_t buf_len);
 
 #ifdef __cplusplus
 }

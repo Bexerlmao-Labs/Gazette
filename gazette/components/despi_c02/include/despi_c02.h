@@ -104,6 +104,14 @@ void despi_c02_fill_circle(int cx, int cy, int r, despi_c02_color_t color);
  */
 void despi_c02_draw_image(int x, int y, int w, int h, const uint8_t *data);
 
+/**
+ * @brief 整块写入双平面帧缓冲 (后端渲染位图直接上屏用)
+ * @param bw_plane  B/W 平面 (PLANE_SIZE = W*H/8 字节, MSB-first, bit=1 白 / bit=0 黑)
+ * @param red_plane Red 平面 (同尺寸, bit=1 红); NULL 表示无红色
+ * @note  仅覆盖帧缓冲, 需再调用 despi_c02_refresh() 上屏; 尺寸必须为整屏 400x300
+ */
+void despi_c02_write_planes(const uint8_t *bw_plane, const uint8_t *red_plane);
+
 #ifdef __cplusplus
 }
 #endif

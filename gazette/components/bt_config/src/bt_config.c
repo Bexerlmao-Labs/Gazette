@@ -24,6 +24,7 @@
 
 #include "bluetooth.h"
 #include "wifi_service.h"
+#include "page_client.h"
 
 static const char *TAG = "bt_config";
 
@@ -41,8 +42,12 @@ static const char *TAG = "bt_config";
 #define BT_CFG_SERVER_NVS_KEY   "url"
 #define BT_CFG_MAX_URL_LEN      128
 
+/* 设备密钥(server_set 的 token 字段, 后端拉取鉴权用)与长度上限 */
+#define BT_CFG_SERVER_KEY_NVS   "token"
+#define BT_CFG_MAX_KEY_LEN      128
+
 /* 工作任务 */
-#define BT_CFG_WORK_STACK      4096
+#define BT_CFG_WORK_STACK      8192
 #define BT_CFG_WORK_PRIO       4
 #define BT_CFG_QUEUE_LEN       4
 
@@ -57,20 +62,27 @@ static const char *TAG = "bt_config";
 #define ERR_WIFI_TIMEOUT "ERR_WIFI_TIMEOUT"
 #define ERR_WIFI_FAIL    "ERR_WIFI_FAIL"
 #define ERR_BUSY         "ERR_BUSY"
+#define ERR_NO_SERVER    "ERR_NO_SERVER"
+#define ERR_NO_AUTH      "ERR_NO_AUTH"
 
 /* ============================ 内部状态 ============================ */
 
 /* 需要在工作任务中串行执行的耗时操作 */
 typedef enum {
     WORK_CMD_CONNECT = 1,        /* wifi_service_connect() (阻塞至拿到 IP 或超时) */
+    WORK_CMD_PULL,               /* page_client_pull() (HTTP 拉取 + 刷屏) */
 } work_cmd_t;
 
 static bool s_initialized = false;
 static QueueHandle_t s_work_queue = NULL;
 static volatile bool s_connecting = false;   /* 仅工作任务与分发线程读写, 且只做一次置位 */
+static volatile bool s_pulling = false;      /* pull_now 防重入 */
 
 /* 后端服务地址(RAM 缓存, 启动时从 NVS 加载; 写入走 server_set) */
 static char s_server_url[BT_CFG_MAX_URL_LEN + 1] = "";
+
+/* 设备密钥(RAM 缓存, 启动时从 NVS 加载; 写入走 server_set 的 token 字段) */
+static char s_device_key[BT_CFG_MAX_KEY_LEN + 1] = "";
 
 /* ==================================================================
  * 发送辅助
@@ -92,7 +104,6 @@ static void send_json(cJSON *obj)
             ESP_LOGW(TAG, "send failed: %s (对端可能未订阅 TX / 已断开)", esp_err_to_name(err));
         }
     }
-    cJSON_free(str);
 }
 
 static void reply_ok(int id, const char *cmd)
@@ -185,6 +196,8 @@ static void bt_config_worker_task(void *arg)
             esp_err_t err = wifi_service_connect();   /* 阻塞至拿到 IP / 失败 / 超时 */
             if (err == ESP_OK) {
                 send_event_wifi_connected();
+                /* 联网成功后自动拉取一次云端画面(后端未配置时仅上报失败事件) */
+                page_client_pull();
             } else if (err == ESP_ERR_TIMEOUT) {
                 send_event_wifi_failed(ERR_WIFI_TIMEOUT, "connect timeout");
             } else {
@@ -194,6 +207,10 @@ static void bt_config_worker_task(void *arg)
             s_connecting = false;
             break;
         }
+        case WORK_CMD_PULL:
+            page_client_pull();                       /* 结果由 page_client 事件上报 */
+            s_pulling = false;
+            break;
         default:
             break;
         }
@@ -228,6 +245,7 @@ static void handle_info(int id)
     cJSON_AddStringToObject(r, "cmd", "info");
     cJSON_AddStringToObject(r, "status", "ok");
     cJSON_AddStringToObject(r, "name", BT_DEVICE_NAME);
+    cJSON_AddStringToObject(r, "sn", BT_CFG_DEVICE_SN);
     cJSON_AddNumberToObject(r, "proto", BT_CFG_PROTO_VERSION);
     cJSON_AddStringToObject(r, "fw", app->version);
     cJSON_AddStringToObject(r, "model", BT_CFG_DEVICE_MODEL);
@@ -328,6 +346,8 @@ static void handle_wifi_status(int id)
         cJSON_AddNullToObject(r, "ssid");
     }
     cJSON_AddBoolToObject(r, "has_cred", wifi_service_has_credentials());
+    /* 设备密钥是否已配置(永不回传明文) */
+    cJSON_AddBoolToObject(r, "has_token", s_device_key[0] != '\0');
     /* 后端服务地址: 未配置为 null, App 可据此判断是否需要下发 server_set */
     if (s_server_url[0] != '\0') {
         cJSON_AddStringToObject(r, "url", s_server_url);
@@ -371,10 +391,21 @@ static void handle_server_set(int id, cJSON *root)
         return;
     }
 
+    /* token(设备密钥)可选: 后端拉取画面鉴权用, 只存不回传 */
+    cJSON *token = cJSON_GetObjectItem(root, "token");
+    const char *key_str = cJSON_IsString(token) ? token->valuestring : NULL;
+    if (key_str && strlen(key_str) > BT_CFG_MAX_KEY_LEN) {
+        reply_err(id, "server_set", ERR_TOO_LONG, "token too long");
+        return;
+    }
+
     nvs_handle_t h;
     esp_err_t err = nvs_open(BT_CFG_SERVER_NVS_NS, NVS_READWRITE, &h);
     if (err == ESP_OK) {
         err = nvs_set_str(h, BT_CFG_SERVER_NVS_KEY, u);
+        if (err == ESP_OK && key_str) {
+            err = nvs_set_str(h, BT_CFG_SERVER_KEY_NVS, key_str);
+        }
         if (err == ESP_OK) {
             err = nvs_commit(h);
         }
@@ -382,7 +413,11 @@ static void handle_server_set(int id, cJSON *root)
     }
     if (err == ESP_OK) {
         strlcpy(s_server_url, u, sizeof(s_server_url));
-        ESP_LOGI(TAG, "server url saved: %s", s_server_url);
+        if (key_str) {
+            strlcpy(s_device_key, key_str, sizeof(s_device_key));
+        }
+        ESP_LOGI(TAG, "server url saved: %s%s", s_server_url,
+                 key_str ? " (token updated)" : "");
         reply_ok(id, "server_set");
     } else {
         reply_err(id, "server_set", ERR_NVS, esp_err_to_name(err));
@@ -402,8 +437,35 @@ static void handle_server_get(int id)
     } else {
         cJSON_AddNullToObject(r, "url");
     }
+    cJSON_AddBoolToObject(r, "has_token", s_device_key[0] != '\0');
     send_json(r);
     cJSON_Delete(r);
+}
+
+/** pull_now: 立即拉取一次云端画面, 结果由 page_updated / pull_failed 事件上报 */
+static void handle_pull_now(int id)
+{
+    if (!wifi_service_is_connected()) {
+        reply_err(id, "pull_now", ERR_WIFI_FAIL, "wifi not connected");
+        return;
+    }
+    char url_check[129];
+    if (!bt_config_get_server_url(url_check, sizeof(url_check))) {
+        reply_err(id, "pull_now", ERR_NO_SERVER, "no server url, send server_set first");
+        return;
+    }
+    if (s_pulling) {
+        reply_err(id, "pull_now", ERR_BUSY, "pull in progress");
+        return;
+    }
+    s_pulling = true;
+    work_cmd_t cmd = WORK_CMD_PULL;
+    if (xQueueSend(s_work_queue, &cmd, 0) != pdTRUE) {
+        s_pulling = false;
+        reply_err(id, "pull_now", ERR_BUSY, "work queue full");
+        return;
+    }
+    reply_ok(id, "pull_now");
 }
 
 /** 分发单条已解析的请求 */
@@ -437,6 +499,7 @@ static void dispatch(cJSON *root)
     else if (strcmp(cmd, "wifi_reset") == 0)     handle_wifi_reset(id);
     else if (strcmp(cmd, "server_set") == 0)     handle_server_set(id, root);
     else if (strcmp(cmd, "server_get") == 0)     handle_server_get(id);
+    else if (strcmp(cmd, "pull_now") == 0)       handle_pull_now(id);
     else reply_err(id, cmd, ERR_UNKNOWN_CMD, NULL);
 }
 
@@ -491,13 +554,15 @@ esp_err_t bt_config_init(void)
         return ESP_OK;
     }
 
-    /* 0. 从 NVS 加载后端服务地址(未配置则保持空串) */
+    /* 0. 从 NVS 加载后端服务地址与设备密钥(未配置则保持空串) */
     nvs_handle_t h;
     if (nvs_open(BT_CFG_SERVER_NVS_NS, NVS_READONLY, &h) == ESP_OK) {
         size_t len = sizeof(s_server_url);
         if (nvs_get_str(h, BT_CFG_SERVER_NVS_KEY, s_server_url, &len) == ESP_OK) {
             ESP_LOGI(TAG, "server url loaded from NVS: %s", s_server_url);
         }
+        len = sizeof(s_device_key);
+        nvs_get_str(h, BT_CFG_SERVER_KEY_NVS, s_device_key, &len);
         nvs_close(h);
     }
 
@@ -568,5 +633,24 @@ bool bt_config_get_server_url(char *buf, size_t buf_len)
         return false;
     }
     strlcpy(buf, s_server_url, buf_len);
+    return true;
+}
+
+void bt_config_get_device_sn(char *buf, size_t buf_len)
+{
+    if (buf == NULL || buf_len == 0) return;
+    strlcpy(buf, BT_CFG_DEVICE_SN, buf_len);
+}
+
+bool bt_config_get_device_key(char *buf, size_t buf_len)
+{
+    if (buf == NULL || buf_len == 0) {
+        return false;
+    }
+    if (s_device_key[0] == '\0') {
+        buf[0] = '\0';
+        return false;
+    }
+    strlcpy(buf, s_device_key, buf_len);
     return true;
 }
