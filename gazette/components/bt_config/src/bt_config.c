@@ -48,7 +48,7 @@ static const char *TAG = "bt_config";
 #define BT_CFG_MAX_KEY_LEN      128
 
 /* 工作任务 */
-#define BT_CFG_WORK_STACK      8192
+#define BT_CFG_WORK_STACK      20480   /* page_client_pull 在此任务做 HTTPS TLS 握手(mbedtls 峰值 ~12-16KB), 8KB 会栈溢出 panic 重启 */
 #define BT_CFG_WORK_PRIO       4
 #define BT_CFG_QUEUE_LEN       4
 
@@ -219,6 +219,9 @@ static void bt_config_worker_task(void *arg)
         default:
             break;
         }
+        /* 栈水位(单位: 字): 剩余低于 ~500 说明逼近溢出, 需再调大 BT_CFG_WORK_STACK */
+        ESP_LOGI(TAG, "work task stack high-water mark: %u bytes",
+                 (unsigned)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t)));
     }
 }
 
