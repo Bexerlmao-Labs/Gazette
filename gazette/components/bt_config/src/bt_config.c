@@ -25,6 +25,7 @@
 #include "bluetooth.h"
 #include "wifi_service.h"
 #include "page_client.h"
+#include "despi_c02.h"
 
 static const char *TAG = "bt_config";
 
@@ -71,12 +72,17 @@ static const char *TAG = "bt_config";
 typedef enum {
     WORK_CMD_CONNECT = 1,        /* wifi_service_connect() (阻塞至拿到 IP 或超时) */
     WORK_CMD_PULL,               /* page_client_pull() (HTTP 拉取 + 刷屏) */
+    WORK_CMD_FRAME_REFRESH,      /* 蓝牙 FRAME 帧接收完毕, 刷屏 */
 } work_cmd_t;
 
 static bool s_initialized = false;
 static QueueHandle_t s_work_queue = NULL;
 static volatile bool s_connecting = false;   /* 仅工作任务与分发线程读写, 且只做一次置位 */
 static volatile bool s_pulling = false;      /* pull_now 防重入 */
+
+/* 蓝牙 FRAME 帧接收状态(仅 NimBLE host 任务读写, 串行安全) */
+static bool s_frame_mode = false;
+static int  s_frame_row = 0;
 
 /* 后端服务地址(RAM 缓存, 启动时从 NVS 加载; 写入走 server_set) */
 static char s_server_url[BT_CFG_MAX_URL_LEN + 1] = "";
@@ -213,6 +219,9 @@ static void bt_config_worker_task(void *arg)
         case WORK_CMD_PULL:
             page_client_pull();                       /* 结果由 page_client 事件上报 */
             s_pulling = false;
+            break;
+        case WORK_CMD_FRAME_REFRESH:
+            despi_c02_refresh();                      /* 蓝牙 FRAME 接收完毕, 刷屏 */
             break;
         default:
             break;
@@ -541,11 +550,42 @@ static void bt_config_on_receive(const char *data, size_t len, void *user_arg)
             continue;
         }
 
+        /* ---- 蓝牙 FRAME 帧协议(旧版推送): FRAME → 每行一条像素行 → END ----
+         * 每字符一个像素: '0'=白 '1'=黑 '2'=红, 其余按白处理(与后端位图约定一致)。
+         * 逐像素直接写入 despi 帧缓冲, END 后投递工作任务刷屏(SPI 传输不在 host 任务做)。 */
+        if (s_frame_mode && strcmp(line, "END") != 0 && line[0] != '{') {
+            for (int x = 0; line[x] != '\0'; x++) {
+                if (line[x] == '1') {
+                    despi_c02_draw_pixel(x, s_frame_row, DESPI_C02_BLACK);
+                } else if (line[x] == '2') {
+                    despi_c02_draw_pixel(x, s_frame_row, DESPI_C02_RED);
+                }
+            }
+            s_frame_row++;
+            continue;
+        }
+        if (strcmp(line, "END") == 0 && s_frame_mode) {
+            s_frame_mode = false;
+            ESP_LOGI(TAG, "FRAME received: %d rows, refresh queued", s_frame_row);
+            work_cmd_t cmd = WORK_CMD_FRAME_REFRESH;
+            xQueueSend(s_work_queue, &cmd, 0);
+            continue;
+        }
+        if (strcmp(line, "FRAME") == 0) {
+            despi_c02_clear_color(DESPI_C02_WHITE);
+            s_frame_row = 0;
+            s_frame_mode = true;
+            ESP_LOGI(TAG, "FRAME push started");
+            continue;
+        }
+
+        /* ---- JSON v1 协议 ---- */
         cJSON *root = cJSON_Parse(line);
         if (root == NULL) {
+            /* 非 JSON 垃圾行(如杂散帧数据)只记日志不回复:
+             * 逐条回复会洪泛 TX, 耗尽控制器 mbuf 导致掉线(MBUF alloc stuck)。 */
             ESP_LOGW(TAG, "RX unparseable line (%u bytes): \"%.100s\"",
                      (unsigned)l, line);
-            reply_err(0, "", ERR_BAD_JSON, "invalid json");
             continue;
         }
         cJSON *jcmd = cJSON_GetObjectItem(root, "cmd");
