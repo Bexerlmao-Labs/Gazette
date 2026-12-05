@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { watch } from 'vue'
+import { computed, onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import PixelIcon from '@/components/PixelIcon.vue'
 import { useDisplayStore } from '@/stores/display'
@@ -14,6 +14,20 @@ watch(
     if (on) router.replace({ name: 'canvas' })
   },
 )
+
+// 页面打开即尝试自动重连之前授权过的设备（首次仍需手动选择一次）
+onMounted(() => {
+  store.tryAutoReconnect()
+})
+
+/** 不支持时的具体诊断提示 */
+const warnText = computed(() => {
+  if (store.ble.supported) return ''
+  if (store.ble.unsupportedReason === 'insecure') {
+    return '当前页面通过非安全源（HTTP）打开，Web Bluetooth 仅在 HTTPS 或 localhost 下可用：请用 localhost 访问，或给后端配置 HTTPS 后重试'
+  }
+  return '当前浏览器未启用 Web Bluetooth：请确认已用新版 Edge/Chrome 并在系统蓝牙开启的电脑上访问；Edge 可访问 edge://flags/#enable-web-bluetooth 手动开启后重启浏览器'
+})
 </script>
 
 <template>
@@ -38,7 +52,7 @@ watch(
           <span class="gate__num">2</span>
           <div>
             <strong>网页直连</strong>
-            <p>点击下方按钮，在浏览器弹窗中选择 PaperDisplay 设备即可，无需系统配对</p>
+            <p>首次使用点击下方按钮，弹窗中只会显示 gazette 设备，选中即可；之后打开页面会自动重连，无需再选</p>
           </div>
         </div>
         <div class="gate__step">
@@ -50,9 +64,7 @@ watch(
         </div>
       </div>
 
-      <p v-if="!store.ble.supported" class="gate__warn">
-        当前浏览器不支持 Web Bluetooth，请使用 Chrome / Edge 打开本页面
-      </p>
+      <p v-if="warnText" class="gate__warn">{{ warnText }}</p>
 
       <button
         class="btn btn--primary btn--block gate__btn"

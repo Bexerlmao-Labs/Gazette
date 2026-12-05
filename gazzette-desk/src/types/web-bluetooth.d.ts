@@ -38,6 +38,8 @@ interface Bluetooth {
     optionalServices?: Array<string | number>
     acceptAllDevices?: boolean
   }): Promise<BluetoothDevice>
+  /** 返回之前授过权的设备（Chrome 支持），用于免弹窗自动重连 */
+  getDevices?(): Promise<BluetoothDevice[]>
 }
 
 interface Navigator {

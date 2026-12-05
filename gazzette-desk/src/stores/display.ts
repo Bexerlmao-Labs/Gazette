@@ -56,6 +56,8 @@ const BLE_CHAR_TX = '6e400003-b5a3-f393-e0a9-e50e24dcca9e'
 const BLE_CHUNK = 480   /* MTU 512 - 3 字节 ATT 头, 尽量减少包数 */
 const BLE_CHUNK_DELAY = 15
 
+/** 设备广播名前缀（固件 BT_DEVICE_NAME），弹窗只显示本设备 */
+const DEVICE_NAME_PREFIX = 'gazette'
 
 /** 固件未上报 SN 时的兑底 SN（固件里也硬编码为同值，见 bt_config.h） */
 const FIXED_DEVICE_SN = 'GAZETTE0001'
@@ -585,49 +587,12 @@ export const useDisplayStore = defineStore('display', () => {
     ble.connecting = true
     try {
       log('> 正在请求蓝牙设备…')
+      // 只过滤广播名前缀为 gazette 的设备，弹窗中不会出现其他蓝牙设备
       const device = await navigator.bluetooth!.requestDevice({
-        acceptAllDevices: true,
+        filters: [{ namePrefix: DEVICE_NAME_PREFIX }],
         optionalServices: [BLE_SERVICE],
       })
-      bleDevice = device
-      device.addEventListener('gattserverdisconnected', onGattDisconnected)
-
-      log('> 正在建立 GATT 连接…')
-      const server = await device.gatt!.connect()
-      const service = await server.getPrimaryService(BLE_SERVICE)
-      txChar = await service.getCharacteristic(BLE_CHAR_TX)
-      rxChar = await service.getCharacteristic(BLE_CHAR_RX)
-      await txChar.startNotifications()
-      txChar.addEventListener('characteristicvaluechanged', onNotify)
-
-      ble.deviceName = device.name || 'ESP32'
-      ble.connected = true
-      log(`< 已连接 ${ble.deviceName}`)
-      notify('蓝牙连接成功')
-
-      // 向开发板握手：读取设备信息与当前网络状态（v1 JSON 协议）
-      try {
-        const info = await sendCommand('info')
-        if (info.status === 'ok') {
-          log(`< info fw=${info.fw} model=${info.model} proto=${info.proto}`)
-          // 固件硬编码 SN（bt_config.h），优先采用
-          if (typeof info.sn === 'string' && info.sn) {
-            ble.sn = info.sn
-            log(`< SN ${ble.sn}`)
-          }
-          // 设备回传屏幕尺寸则自动同步画布（缺省用当前画布尺寸）
-          if (typeof info.width === 'number' && typeof info.height === 'number'
-            && info.width > 0 && info.height > 0) {
-            resize(info.width, info.height)
-            log(`< SIZE ${info.width}x${info.height} · 屏幕尺寸已同步`)
-            notify(`已读取屏幕尺寸 ${info.width} × ${info.height}`)
-          }
-        }
-      } catch {
-        log('! 设备未回复 info（旧固件？）')
-      }
-      await refreshWifiStatus().catch(() => {})
-      await registerCloudDevice()
+      await setupConnection(device)
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       log(`! 连接失败 ${message}`)
@@ -641,6 +606,131 @@ export const useDisplayStore = defineStore('display', () => {
       cleanupBle()
     } finally {
       ble.connecting = false
+    }
+  }
+
+  /** GATT 连接 + 订阅 + 握手（requestDevice 选定后与自动重连共用） */
+  async function setupConnection(device: BluetoothDevice) {
+    bleDevice = device
+    device.addEventListener('gattserverdisconnected', onGattDisconnected)
+
+    log('> 正在建立 GATT 连接…')
+    const server = await device.gatt!.connect()
+    const service = await server.getPrimaryService(BLE_SERVICE)
+    txChar = await service.getCharacteristic(BLE_CHAR_TX)
+    rxChar = await service.getCharacteristic(BLE_CHAR_RX)
+    await txChar.startNotifications()
+    txChar.addEventListener('characteristicvaluechanged', onNotify)
+
+    ble.deviceName = device.name || DEVICE_NAME_PREFIX
+    ble.connected = true
+    log(`< 已连接 ${ble.deviceName}`)
+    notify('蓝牙连接成功')
+
+    // 向开发板握手：读取设备信息与当前网络状态（v1 JSON 协议）
+    try {
+      const info = await sendCommand('info')
+      if (info.status === 'ok') {
+        log(`< info fw=${info.fw} model=${info.model} proto=${info.proto}`)
+        // 固件硬编码 SN（bt_config.h），优先采用
+        if (typeof info.sn === 'string' && info.sn) {
+          ble.sn = info.sn
+          log(`< SN ${ble.sn}`)
+        }
+        // 设备回传屏幕尺寸则自动同步画布（缺省用当前画布尺寸）
+        if (typeof info.width === 'number' && typeof info.height === 'number'
+          && info.width > 0 && info.height > 0) {
+          resize(info.width, info.height)
+          log(`< SIZE ${info.width}x${info.height} · 屏幕尺寸已同步`)
+          notify(`已读取屏幕尺寸 ${info.width} × ${info.height}`)
+        }
+      }
+    } catch {
+      log('! 设备未回复 info（旧固件？）')
+    }
+    await refreshWifiStatus().catch(() => {})
+    await registerCloudDevice()
+  }
+
+  /** 页面加载后自动重连之前授权过的设备（getDevices 无需弹窗，实现"默认连接"） */
+  async function tryAutoReconnect(): Promise<boolean> {
+    if (!ble.supported || ble.connected || ble.connecting) return false
+    const bt = navigator.bluetooth as Bluetooth & { getDevices?: () => Promise<BluetoothDevice[]> }
+    if (typeof bt.getDevices !== 'function') return false
+    try {
+      const known = await bt.getDevices()
+      if (!known.length) {
+        log('· 尚无已授权设备，需要手动选择一次')
+        return false
+      }
+      log(`· 发现已授权设备 ${known[0].name || DEVICE_NAME_PREFIX}，自动重连中…`)
+      ble.connecting = true
+      await setupConnection(known[0])
+      return true
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      log(`! 自动重连失败 ${message}（设备可能未开机广播，请手动连接）`)
+      cleanupBle()
+      return false
+    } finally {
+      ble.connecting = false
+    }
+  }
+
+  function waitFor(predicate: () => boolean, timeoutMs: number) {
+    return new Promise<void>((resolve) => {
+      const start = Date.now()
+      const timer = setInterval(() => {
+        if (predicate() || Date.now() - start > timeoutMs) {
+          clearInterval(timer)
+          resolve()
+        }
+      }, 100)
+    })
+  }
+
+  /** 蓝牙连接成功后自动向云端注册设备，并取得设备密钥（deviceKey）备用 */
+  async function registerCloudDevice() {
+    // SN: 固件 info 已回传（硬编码在固件 bt_config.h）；未回传时用固定 SN 兑底
+    if (!ble.sn) ble.sn = FIXED_DEVICE_SN
+    log(`> 使用设备 SN ${ble.sn}`)
+
+    let device: CloudDevice | null = null
+    try {
+      device = await registerDevice({
+        sn: ble.sn,
+        name: ble.deviceName || '蓝牙墨水屏',
+        width: width.value,
+        height: height.value,
+      })
+      log('< 云端注册成功')
+    } catch {
+      // SN 已注册过（409）或其它原因：从设备列表取回（含 deviceKey）
+    }
+
+    if (!device || !device.deviceKey) {
+      try {
+        const devices = await listDevices()
+        device = devices.find((d) => d.deviceSn === ble.sn) ?? null
+      } catch {
+        /* 云端不可用 */
+      }
+    }
+
+    if (device?.deviceKey) {
+      ble.deviceKey = device.deviceKey
+      ble.cloudMode = 'cloud'
+      log('< 设备已在云端就绪（deviceKey 已取得）')
+      // 已联网 + 已配置后端地址：自动把 url+token 写入固件并拉取一次画面
+      const appConfig = useAppConfigStore()
+      if (appConfig.backendUrl && wifi.linkConnected) {
+        await syncBackendUrlToDevice().catch(() => {})
+        await pullFromNetwork().catch(() => {})
+      }
+    } else {
+      ble.cloudMode = 'offline'
+      log('! 云端注册失败（不影响蓝牙推送与配网）')
+      notify('云端注册失败，当前仅可使用离线模式（蓝牙推送）')
     }
   }
 
@@ -899,6 +989,7 @@ export const useDisplayStore = defineStore('display', () => {
     // bluetooth
     ble,
     connectBluetooth,
+    tryAutoReconnect,
     disconnectBluetooth,
     push,
     // wifi config
