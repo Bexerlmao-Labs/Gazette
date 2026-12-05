@@ -543,79 +543,95 @@ static void dispatch(cJSON *root)
  * BT 接收钩子(NimBLE host 任务上下文)
  * ================================================================== */
 
+/* 跨回调行重组: 一行画面(400 字符)或一条 JSON 可能被对端蓝牙栈按 MTU
+ * 拆成多次回调送达(Windows 等平台会自动分片 write-without-response),
+ * 必须按 '\n' 重组出完整行再处理, 否则一行画面会被当成两行写入,
+ * 导致屏幕内容纵向翻倍、行间混入右半行(上半部分被拉长)。 */
+static char   s_rx_line[BT_MAX_DATA_LEN + 1];
+static size_t s_rx_line_len = 0;
+static bool   s_rx_overflow = false;
+
+/** 处理一条完整行(不含 '\n') */
+static void process_line(char *line)
+{
+    size_t l = strlen(line);
+    while (l > 0 && (line[l - 1] == '\r' || line[l - 1] == ' ')) {
+        line[--l] = '\0';
+    }
+    if (l == 0) {
+        return;
+    }
+
+    /* ---- 蓝牙 FRAME 帧协议(旧版推送): FRAME → 每行一条像素行 → END ----
+     * 每字符一个像素: '0'=白 '1'=黑 '2'=红, 其余按白处理(与后端位图约定一致)。
+     * 逐像素直接写入 despi 帧缓冲, END 后投递工作任务刷屏(SPI 传输不在 host 任务做)。 */
+    if (s_frame_mode && strcmp(line, "END") != 0 && line[0] != '{') {
+        for (int x = 0; line[x] != '\0'; x++) {
+            if (line[x] == '1') {
+                despi_c02_draw_pixel(x, s_frame_row, DESPI_C02_BLACK);
+            } else if (line[x] == '2') {
+                despi_c02_draw_pixel(x, s_frame_row, DESPI_C02_RED);
+            }
+        }
+        s_frame_row++;
+        return;
+    }
+    if (strcmp(line, "END") == 0 && s_frame_mode) {
+        s_frame_mode = false;
+        ESP_LOGI(TAG, "FRAME received: %d rows, refresh queued", s_frame_row);
+        work_cmd_t cmd = WORK_CMD_FRAME_REFRESH;
+        xQueueSend(s_work_queue, &cmd, 0);
+        return;
+    }
+    if (strcmp(line, "FRAME") == 0) {
+        despi_c02_clear_color(DESPI_C02_WHITE);
+        s_frame_row = 0;
+        s_frame_mode = true;
+        ESP_LOGI(TAG, "FRAME push started");
+        return;
+    }
+
+    /* ---- JSON v1 协议 ---- */
+    cJSON *root = cJSON_Parse(line);
+    if (root == NULL) {
+        /* 非 JSON 垃圾行(如杂散帧数据)只记日志不回复:
+         * 逐条回复会洪泛 TX, 耗尽控制器 mbuf 导致掉线(MBUF alloc stuck)。 */
+        ESP_LOGW(TAG, "RX unparseable line (%u bytes): \"%.100s\"",
+                 (unsigned)l, line);
+        return;
+    }
+    cJSON *jcmd = cJSON_GetObjectItem(root, "cmd");
+    if (!cJSON_IsString(jcmd) || jcmd->valuestring[0] == '\0') {
+        ESP_LOGW(TAG, "RX line missing cmd (%u bytes): \"%.100s\"",
+                 (unsigned)l, line);
+    }
+    dispatch(root);
+    cJSON_Delete(root);
+}
+
 static void bt_config_on_receive(const char *data, size_t len, void *user_arg)
 {
     (void)user_arg;
 
-    if (len > BT_MAX_DATA_LEN) {
-        reply_err(0, "", ERR_TOO_LONG, NULL);
-        return;
-    }
-
-    /* 拷贝后按行切分: 容忍结尾 '\n' 以及一条写入携带多条命令。
-     * 用静态缓冲: 本函数只会在 NimBLE host 任务串行执行, 且其栈只有数 KB。 */
-    static char buf[BT_MAX_DATA_LEN + 1];
-    memcpy(buf, data, len);
-    buf[len] = '\0';
-
-    char *save = NULL;
-    for (char *line = strtok_r(buf, "\n", &save);
-         line != NULL;
-         line = strtok_r(NULL, "\n", &save)) {
-
-        size_t l = strlen(line);
-        while (l > 0 && (line[l - 1] == '\r' || line[l - 1] == ' ')) {
-            line[--l] = '\0';
-        }
-        if (l == 0) {
-            continue;
-        }
-
-        /* ---- 蓝牙 FRAME 帧协议(旧版推送): FRAME → 每行一条像素行 → END ----
-         * 每字符一个像素: '0'=白 '1'=黑 '2'=红, 其余按白处理(与后端位图约定一致)。
-         * 逐像素直接写入 despi 帧缓冲, END 后投递工作任务刷屏(SPI 传输不在 host 任务做)。 */
-        if (s_frame_mode && strcmp(line, "END") != 0 && line[0] != '{') {
-            for (int x = 0; line[x] != '\0'; x++) {
-                if (line[x] == '1') {
-                    despi_c02_draw_pixel(x, s_frame_row, DESPI_C02_BLACK);
-                } else if (line[x] == '2') {
-                    despi_c02_draw_pixel(x, s_frame_row, DESPI_C02_RED);
-                }
+    /* 逐字节喂入行缓冲, 遇 '\n' 重组出完整行交给 process_line; 超长行丢弃 */
+    for (size_t i = 0; i < len; i++) {
+        char c = data[i];
+        if (c == '\n') {
+            if (s_rx_overflow) {
+                ESP_LOGW(TAG, "RX line overflow, dropped");
+            } else {
+                s_rx_line[s_rx_line_len] = '\0';
+                process_line(s_rx_line);
             }
-            s_frame_row++;
+            s_rx_line_len = 0;
+            s_rx_overflow = false;
             continue;
         }
-        if (strcmp(line, "END") == 0 && s_frame_mode) {
-            s_frame_mode = false;
-            ESP_LOGI(TAG, "FRAME received: %d rows, refresh queued", s_frame_row);
-            work_cmd_t cmd = WORK_CMD_FRAME_REFRESH;
-            xQueueSend(s_work_queue, &cmd, 0);
-            continue;
+        if (s_rx_line_len < BT_MAX_DATA_LEN) {
+            s_rx_line[s_rx_line_len++] = c;
+        } else {
+            s_rx_overflow = true;
         }
-        if (strcmp(line, "FRAME") == 0) {
-            despi_c02_clear_color(DESPI_C02_WHITE);
-            s_frame_row = 0;
-            s_frame_mode = true;
-            ESP_LOGI(TAG, "FRAME push started");
-            continue;
-        }
-
-        /* ---- JSON v1 协议 ---- */
-        cJSON *root = cJSON_Parse(line);
-        if (root == NULL) {
-            /* 非 JSON 垃圾行(如杂散帧数据)只记日志不回复:
-             * 逐条回复会洪泛 TX, 耗尽控制器 mbuf 导致掉线(MBUF alloc stuck)。 */
-            ESP_LOGW(TAG, "RX unparseable line (%u bytes): \"%.100s\"",
-                     (unsigned)l, line);
-            continue;
-        }
-        cJSON *jcmd = cJSON_GetObjectItem(root, "cmd");
-        if (!cJSON_IsString(jcmd) || jcmd->valuestring[0] == '\0') {
-            ESP_LOGW(TAG, "RX line missing cmd (%u bytes): \"%.100s\"",
-                     (unsigned)l, line);
-        }
-        dispatch(root);
-        cJSON_Delete(root);
     }
 }
 
