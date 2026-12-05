@@ -519,15 +519,31 @@ bt_send_internal(const uint8_t *data, size_t len)
         status = BLE_HS_ENOTCONN;
         err = ESP_ERR_INVALID_STATE;
     } else {
-        struct os_mbuf *om = ble_hs_mbuf_from_flat(data, len);
-        if (om == NULL) {
-            /* mbuf 耗尽: 高频写入(如画面帧)打满 msys 池, 稍后重试即可 */
-            ESP_LOGW(TAG, "send failed: mbuf exhausted (ESP_ERR_NO_MEM)");
-            status = BLE_HS_ENOMEM;
-            err = ESP_ERR_NO_MEM;
+        /* 协议约定单行 JSON 以 '\n' 结尾: 对端按行切分, 缺结尾符会让对端无法解析。
+         * 在此统一兜底(已有结尾符则原样发送), 避免每个调用方各自记得补。 */
+        uint8_t send_buf[BT_MAX_DATA_LEN + 1];
+        bool need_nl = (len > 0 && data[len - 1] != '\n');
+        if (need_nl && len >= BT_MAX_DATA_LEN) {
+            ESP_LOGW(TAG, "send failed: too long for newline (%u bytes)", (unsigned)len);
+            status = BLE_HS_EBADDATA;
+            err = ESP_ERR_INVALID_SIZE;
         } else {
-            status = ble_gatts_notify_custom(conn, nus_tx_chr_handle, om);
-            err = (status == 0) ? ESP_OK : ESP_FAIL;
+            if (need_nl) {
+                memcpy(send_buf, data, len);
+                send_buf[len] = '\n';
+                data = send_buf;
+                len++;
+            }
+            struct os_mbuf *om = ble_hs_mbuf_from_flat(data, len);
+            if (om == NULL) {
+                /* mbuf 耗尽: 高频写入(如画面帧)打满 msys 池, 稍后重试即可 */
+                ESP_LOGW(TAG, "send failed: mbuf exhausted (ESP_ERR_NO_MEM)");
+                status = BLE_HS_ENOMEM;
+                err = ESP_ERR_NO_MEM;
+            } else {
+                status = ble_gatts_notify_custom(conn, nus_tx_chr_handle, om);
+                err = (status == 0) ? ESP_OK : ESP_FAIL;
+            }
         }
     }
 

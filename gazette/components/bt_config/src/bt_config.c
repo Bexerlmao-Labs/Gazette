@@ -541,8 +541,15 @@ static void bt_config_on_receive(const char *data, size_t len, void *user_arg)
 
         cJSON *root = cJSON_Parse(line);
         if (root == NULL) {
+            ESP_LOGW(TAG, "RX unparseable line (%u bytes): \"%.100s\"",
+                     (unsigned)l, line);
             reply_err(0, "", ERR_BAD_JSON, "invalid json");
             continue;
+        }
+        cJSON *jcmd = cJSON_GetObjectItem(root, "cmd");
+        if (!cJSON_IsString(jcmd) || jcmd->valuestring[0] == '\0') {
+            ESP_LOGW(TAG, "RX line missing cmd (%u bytes): \"%.100s\"",
+                     (unsigned)l, line);
         }
         dispatch(root);
         cJSON_Delete(root);
