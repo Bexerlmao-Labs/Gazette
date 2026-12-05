@@ -313,8 +313,14 @@ export const useDisplayStore = defineStore('display', () => {
     revision.value++
   }
 
-  /* -------------------------------------------------------- 云端场景保存 */
+  /* -------------------------------------------------------- 云端场景同步 */
   const cloudSaving = ref(false)
+  /** 当前画布对应的云端场景：首次保存创建场景，之后每步编辑原地更新 */
+  const cloudSceneId = ref<number | null>(null)
+  const cloudSceneName = ref('')
+  /** 当前蓝牙设备对应的云端设备 id（按 SN 缓存，避免每次同步都拉设备列表） */
+  const boundDeviceId = ref<number | null>(null)
+  const boundDeviceSn = ref('')
 
   /** 画布（含放置组件图层）渲染为 PNG dataURL，透明底填白 */
   function renderCanvasPngDataUrl(): string {
@@ -338,41 +344,71 @@ export const useDisplayStore = defineStore('display', () => {
     return c.toDataURL('image/png')
   }
 
-  /** 当前画布保存为云端场景，并绑定到已连接的蓝牙设备；
-   *  设备在线时自动拉取，墨水屏立即出新画面 */
-  async function saveSceneToCloud() {
+  /**
+   * 画布同步到云端：首次创建场景，之后更新同一场景并绑定到当前蓝牙设备。
+   * 保存后【不】触发设备刷屏 —— 设备按固件 5 分钟定时轮询节奏拉取；
+   * 需要立即更新屏幕时用「蓝牙推送」或网络页的「从云端拉取」。
+   */
+  async function saveSceneToCloud(manual = false) {
     if (cloudSaving.value) return
+    if (!ble.connected) {
+      if (manual) notify('请先连接蓝牙再同步到云端')
+      return
+    }
     cloudSaving.value = true
     try {
+      if (!cloudSceneName.value) {
+        cloudSceneName.value = `画布 ${new Date().toLocaleString('zh-CN', { hour12: false })}`
+      }
       const scene = await saveScene({
-        name: `画布 ${new Date().toLocaleString('zh-CN', { hour12: false })}`,
+        id: cloudSceneId.value ?? undefined,
+        name: cloudSceneName.value,
         width: width.value,
         height: height.value,
         baseImageBase64: renderCanvasPngDataUrl(),
         // 设备端解码约定: bpp2-msb, 编码 0=白 1=黑 2=红（见 page_client get_code）
         bitmapEncoding: { bits: 2, bitOrder: 'msb', white: '0', black: '1', red: '2', yellow: '', blue: '', green: '' },
       })
-      log(`< 场景已保存 #${scene.id} ${scene.name}`)
+      cloudSceneId.value = scene.id
 
-      // 绑定到当前蓝牙设备（云端按 SN 找设备 id）
-      const devices = await listDevices()
-      const dev = devices.find((d) => d.deviceSn === ble.sn)
-      if (!dev) throw new Error('云端未找到当前设备，请先连接蓝牙')
-      await updateDevice(dev.id, { bindScene: true, currentSceneId: scene.id })
-      log(`> 场景 #${scene.id} 已绑定设备 ${ble.sn}`)
-
-      if (ble.connected && wifi.linkConnected) {
-        await pullFromNetwork()
-      } else {
-        notify('画面已保存到云端并绑定设备')
+      if (boundDeviceId.value == null || boundDeviceSn.value !== ble.sn) {
+        const devices = await listDevices()
+        const dev = devices.find((d) => d.deviceSn === ble.sn)
+        if (!dev) throw new Error('云端未找到当前设备，请先连接蓝牙')
+        boundDeviceId.value = dev.id
+        boundDeviceSn.value = ble.sn
       }
+      // 重新绑定场景（后端会清 currentHash，设备下次定时轮询即拉到新画面）
+      await updateDevice(boundDeviceId.value, { bindScene: true, currentSceneId: scene.id })
+      log(`< 画布已同步到云端 #${scene.id}（设备将在下次定时刷新时更新屏幕）`)
+      if (manual) notify('画面已保存到云端并绑定设备')
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
-      log(`! 保存到云端失败: ${message}`)
-      notify(`保存到云端失败: ${message}`)
+      log(`! 云端同步失败: ${message}`)
+      if (manual) notify(`保存到云端失败: ${message}`)
     } finally {
       cloudSaving.value = false
     }
+  }
+
+  /** 自动同步调度：编辑停止 1.5s 后推送云端；保存中有新编辑则完成后再排一次 */
+  let autoSaveTimer: ReturnType<typeof setTimeout> | undefined
+  let autoSavePending = false
+  function scheduleCloudSync() {
+    if (!ble.connected) return
+    if (cloudSaving.value) {
+      autoSavePending = true
+      return
+    }
+    if (autoSaveTimer) clearTimeout(autoSaveTimer)
+    autoSaveTimer = setTimeout(() => {
+      void saveSceneToCloud(false).finally(() => {
+        if (autoSavePending) {
+          autoSavePending = false
+          scheduleCloudSync()
+        }
+      })
+    }, 1500)
   }
 
   /* ------------------------------------------------------------- export */
@@ -1021,6 +1057,13 @@ export const useDisplayStore = defineStore('display', () => {
   function selectPlaced(uid: string | null) {
     selectedPlacedUid.value = uid
   }
+
+  /* ---------------------------------------- 自动云同步（每步编辑防抖推送） */
+  watch([revision, placedComponents], scheduleCloudSync, { deep: true })
+  // 蓝牙连上后先把当前画布同步一次（建立/更新场景并绑定设备）
+  watch(() => ble.connected, (on) => {
+    if (on) scheduleCloudSync()
+  })
 
   /* -------------------------------------------------------------- modal */
   const activeModal = ref<ModalName>(null)

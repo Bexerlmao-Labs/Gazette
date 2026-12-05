@@ -20,11 +20,6 @@ async function onPush() {
   await store.push()
   router.push({ name: 'network' })
 }
-
-/** 画布保存为云端场景并绑定当前设备；设备在线时自动拉取刷屏 */
-async function onCloudSave() {
-  await store.saveSceneToCloud()
-}
 </script>
 
 <template>
@@ -98,14 +93,6 @@ async function onCloudSave() {
       <button class="btn btn--ghost btn--sm" @click="store.openModal('export')">
         <PixelIcon name="download" :size="14" />
         导出
-      </button>
-      <button
-        class="btn"
-        :disabled="store.cloudSaving"
-        @click="onCloudSave"
-      >
-        <PixelIcon name="download" :size="15" />
-        {{ store.cloudSaving ? '保存中…' : '保存到云端' }}
       </button>
       <button
         class="btn btn--primary"
