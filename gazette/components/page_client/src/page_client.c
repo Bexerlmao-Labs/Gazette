@@ -1,10 +1,12 @@
 //
 // 页面拉取客户端(page_client)实现
-// 流程: 拼 URL(sn/key/hash) → HTTP GET → cJSON 解析 R 包装 → base64 解码
+// 流程: 拼 URL(sn/key/hash) → HTTP GET → 栈上提取字段 → image 原地 base64 解码
 //       → 按格式(bpp{N}-{msb|lsb})展开成双平面帧缓冲 → 刷屏 → BLE 事件上报
 //
-// 内存预算(无 PSRAM): HTTP 响应缓冲 48KB + cJSON 树(镜像 image 字符串 ~40KB)
-//   → 解析后立刻释放响应缓冲 → base64 解码 30KB → 展开到静态双平面 30KB。
+// 内存预算(无 PSRAM): HTTP 响应缓冲 48KB 一路用到最后 ——
+// 小字段复制到栈, image 的 base64 直接在响应缓冲内原地解码(峰值 ~48KB),
+// 解码出的位图展开到静态双平面 30KB。不引入 cJSON 整包解析:
+// 它会镜像 ~40KB 的 image 字符串, 峰值 ~90KB 在共存堆上分配失败。
 //
 // 创建于 2026/11/20
 //
@@ -15,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "esp_log.h"
+#include "esp_system.h"
 #include "esp_heap_caps.h"
 #include "nvs.h"
 #include "cJSON.h"
@@ -188,6 +191,85 @@ static bool parse_format(const char *fmt, int *bits, bool *lsb)
     return true;
 }
 
+/* ============================ JSON 字段提取 ============================ */
+
+/* R 包装由本方后端生成(字段值无转义、无同名嵌套), 平面提取足够可靠。
+ * 刻意不用 cJSON 整包解析: 它会镜像 ~40KB 的 image 字符串,
+ * 在 WiFi/TLS/BLE 共存的堆上峰值内存分配失败 → "invalid json"。 */
+
+/** 定位 "key":"..." 的字符串值(不修改缓冲), 返回值起点与长度 */
+static bool json_locate_string(const char *json, const char *key,
+                               const char **val, size_t *val_len)
+{
+    char pat[32];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = json;
+    while ((p = strstr(p, pat)) != NULL) {
+        p += strlen(pat);
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p != ':') continue;
+        p++;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p != '"') continue;
+        p++;
+        const char *end = strchr(p, '"');
+        if (end == NULL) return false;
+        *val = p;
+        *val_len = (size_t)(end - p);
+        return true;
+    }
+    return false;
+}
+
+/** 复制 "key":"..." 的字符串值到栈缓冲 */
+static bool json_copy_string(const char *json, const char *key,
+                             char *out, size_t out_len)
+{
+    const char *v = NULL;
+    size_t n = 0;
+    if (!json_locate_string(json, key, &v, &n)) return false;
+    if (n >= out_len) n = out_len - 1;
+    memcpy(out, v, n);
+    out[n] = '\0';
+    return true;
+}
+
+/** 解析 "key":数字 */
+static bool json_int_value(const char *json, const char *key, int *out)
+{
+    char pat[32];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (p == NULL) return false;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != ':') return false;
+    p++;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p < '0' || *p > '9') return false;
+    *out = (int)strtol(p, NULL, 10);
+    return true;
+}
+
+/** 解析 "key":true/false, *found 表示字段是否存在 */
+static bool json_bool_value(const char *json, const char *key,
+                            bool *out, bool *found)
+{
+    char pat[32];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    *found = false;
+    const char *p = strstr(json, pat);
+    if (p == NULL) return false;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != ':') return false;
+    p++;
+    while (*p == ' ' || *p == '\t') p++;
+    if (strncmp(p, "true", 4) == 0)  { *out = true;  *found = true; return true; }
+    if (strncmp(p, "false", 5) == 0) { *out = false; *found = true; return true; }
+    return false;
+}
+
 /* ============================ 拉取主流程 ============================ */
 
 esp_err_t page_client_pull(void)
@@ -243,59 +325,60 @@ esp_err_t page_client_pull(void)
         return ESP_FAIL;
     }
 
-    /* ---- 3. 解析 R 包装 ---- */
-    cJSON *root = cJSON_ParseWithLength(resp, resp_len > 0 ? resp_len : strlen(resp));
-    free(resp);                              /* cJSON 已拷贝所需字段, 立刻释放 */
-    if (!root) {
-        send_event("pull_failed", ERR_HTTP_PARSE, "invalid json", NULL);
+    /* ---- 3. 提取 JSON 字段(全部复制到栈上; image 不复制, 稍后原地解码) ---- */
+    ESP_LOGI(TAG, "pull parse: heap free=%u, largest block=%u",
+             (unsigned)esp_get_free_heap_size(),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
+
+    int code = 0;
+    if (!json_int_value(resp, "code", &code)) {
+        free(resp);
+        send_event("pull_failed", ERR_HTTP_PARSE, "missing code", NULL);
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (code != 0) {
+        char message[96] = "biz error";
+        json_copy_string(resp, "message", message, sizeof(message));
+        free(resp);
+        send_event("pull_failed", ERR_HTTP_STATUS, message, NULL);
         return ESP_ERR_INVALID_STATE;
     }
 
-    cJSON *jcode = cJSON_GetObjectItem(root, "code");
-    if (cJSON_IsNumber(jcode) && (int)jcode->valuedouble != 0) {
-        const char *message = cJSON_GetStringValue(cJSON_GetObjectItem(root, "message"));
-        send_event("pull_failed", ERR_HTTP_STATUS, message ? message : "biz error", NULL);
-        cJSON_Delete(root);
-        return ESP_ERR_INVALID_STATE;
-    }
+    char cur_hash[PAGE_HASH_LEN + 1] = "";
+    json_copy_string(resp, "hash", cur_hash, sizeof(cur_hash));
 
-    cJSON *data = cJSON_GetObjectItem(root, "data");
-    cJSON *jchanged = data ? cJSON_GetObjectItem(data, "changed") : NULL;
-    if (!cJSON_IsObject(data) || !cJSON_IsBool(jchanged)) {
+    bool changed = false, has_changed = false;
+    json_bool_value(resp, "changed", &changed, &has_changed);
+    if (!has_changed) {
+        free(resp);
         send_event("pull_failed", ERR_HTTP_PARSE, "missing data.changed", NULL);
-        cJSON_Delete(root);
         return ESP_ERR_INVALID_STATE;
     }
-
-    const char *cur_hash =
-        cJSON_GetStringValue(cJSON_GetObjectItem(data, "hash"));
 
     /* ---- 4. 未变化: 上报后直接返回 ---- */
-    if (!cJSON_IsTrue(jchanged)) {
+    if (!changed) {
+        free(resp);
         send_event("page_unchanged", NULL, NULL, cur_hash);
-        cJSON_Delete(root);
-        ESP_LOGI(TAG, "page unchanged (hash=%s)", cur_hash ? cur_hash : "-");
+        ESP_LOGI(TAG, "page unchanged (hash=%s)", cur_hash);
         return ESP_OK;
     }
 
-    /* ---- 5. 校验尺寸 / 格式 / image ---- */
-    cJSON *jw = cJSON_GetObjectItem(data, "width");
-    cJSON *jh = cJSON_GetObjectItem(data, "height");
-    const char *fmt = cJSON_GetStringValue(cJSON_GetObjectItem(data, "format"));
-    const char *b64 = cJSON_GetStringValue(cJSON_GetObjectItem(data, "image"));
-    if (!cJSON_IsNumber(jw) || !cJSON_IsNumber(jh) || !b64 || !fmt) {
-        send_event("pull_failed", ERR_HTTP_PARSE, "missing width/height/format/image", NULL);
-        cJSON_Delete(root);
+    /* ---- 5. 校验尺寸 / 格式 ---- */
+    char fmt[24] = "";
+    int w = 0, h = 0;
+    if (!json_copy_string(resp, "format", fmt, sizeof(fmt)) ||
+        !json_int_value(resp, "width", &w) ||
+        !json_int_value(resp, "height", &h)) {
+        free(resp);
+        send_event("pull_failed", ERR_HTTP_PARSE, "missing width/height/format", NULL);
         return ESP_ERR_INVALID_STATE;
     }
-    if ((int)jw->valuedouble != DESPI_C02_WIDTH ||
-        (int)jh->valuedouble != DESPI_C02_HEIGHT) {
+    if (w != DESPI_C02_WIDTH || h != DESPI_C02_HEIGHT) {
         char msg[64];
         snprintf(msg, sizeof(msg), "size %dx%d != panel %dx%d",
-                 (int)jw->valuedouble, (int)jh->valuedouble,
-                 DESPI_C02_WIDTH, DESPI_C02_HEIGHT);
+                 w, h, DESPI_C02_WIDTH, DESPI_C02_HEIGHT);
+        free(resp);
         send_event("pull_failed", ERR_HTTP_PARSE, msg, NULL);
-        cJSON_Delete(root);
         return ESP_ERR_INVALID_STATE;
     }
     int bits = 0;
@@ -303,47 +386,49 @@ esp_err_t page_client_pull(void)
     if (!parse_format(fmt, &bits, &lsb)) {
         char msg[48];
         snprintf(msg, sizeof(msg), "unsupported format %s", fmt);
+        free(resp);
         send_event("pull_failed", ERR_HTTP_PARSE, msg, NULL);
-        cJSON_Delete(root);
         return ESP_ERR_INVALID_STATE;
     }
     size_t expect = (size_t)(((DESPI_C02_WIDTH * bits + 7) / 8) * DESPI_C02_HEIGHT);
-
-    /* ---- 6. base64 解码(两段式: 先取所需长度) ---- */
-    size_t b64_len = strlen(b64);
     if (expect == 0 || expect > MAX_BITMAP_BYTES) {
         char msg[64];
         snprintf(msg, sizeof(msg), "expect %u > max %u",
                  (unsigned)expect, (unsigned)MAX_BITMAP_BYTES);
+        free(resp);
         send_event("pull_failed", ERR_HTTP_PARSE, msg, NULL);
-        cJSON_Delete(root);
         return ESP_ERR_INVALID_STATE;
     }
-    uint8_t *bitmap = malloc(expect);
-    if (!bitmap) {
-        send_event("pull_failed", ERR_HTTP_FAIL, "oom for bitmap", NULL);
-        cJSON_Delete(root);
-        return ESP_ERR_NO_MEM;
+
+    /* ---- 6. image 原地 base64 解码(不为位图另开缓冲) ----
+     * 解码输出(≤30KB)写在响应缓冲起始处; 源在目标之后且 4 进 3 出,
+     * 写入位置永远落后读取位置, 前向覆盖安全 */
+    const char *b64 = NULL;
+    size_t b64_len = 0;
+    if (!json_locate_string(resp, "image", &b64, &b64_len)) {
+        free(resp);
+        send_event("pull_failed", ERR_HTTP_PARSE, "missing image", NULL);
+        return ESP_ERR_INVALID_STATE;
     }
-    /* 单步解码到 expect 大小的缓冲: 不能用空缓冲探测长度做失败判据,
-     * 那次调用合法时也返回 MBEDTLS_ERR_BASE64_BUFFER_TOO_SMALL(非 0) */
     size_t raw_len = 0;
-    if (mbedtls_base64_decode(bitmap, expect, &raw_len,
+    if (mbedtls_base64_decode((unsigned char *)resp, expect, &raw_len,
                               (const unsigned char *)b64, b64_len) != 0 ||
         raw_len != expect) {
-        free(bitmap);
         char msg[64];
         snprintf(msg, sizeof(msg), "image len %u != expect %u",
                  (unsigned)raw_len, (unsigned)expect);
+        free(resp);
         send_event("pull_failed", ERR_HTTP_PARSE, msg, NULL);
-        cJSON_Delete(root);
         return ESP_ERR_INVALID_STATE;
     }
-    cJSON_Delete(root);                      /* 位图已解码, cJSON 树可释放 */
 
     /* ---- 7. 展开双平面 → 写帧缓冲 → 刷屏 ---- */
-    unpack_to_planes(bitmap, raw_len, bits, lsb);
-    free(bitmap);
+    unpack_to_planes((const uint8_t *)resp, raw_len, bits, lsb);
+    free(resp);
+
+    /* 展开结果拷入 epaper 库帧缓冲: refresh() 刷的是库内部 fb,
+     * 不拷贝的话屏上永远是旧内容 */
+    despi_c02_write_planes(s_plane_bw, s_plane_red);
 
     esp_err_t rerr = despi_c02_refresh();
     if (rerr != ESP_OK) {
@@ -352,9 +437,9 @@ esp_err_t page_client_pull(void)
     }
     despi_c02_partial_setup();
 
-    if (cur_hash) save_last_hash(cur_hash);
+    if (cur_hash[0] != '\0') save_last_hash(cur_hash);
     send_event("page_updated", NULL, NULL, cur_hash);
     ESP_LOGI(TAG, "page updated: %dbpp %s, hash=%s", bits, lsb ? "lsb" : "msb",
-             cur_hash ? cur_hash : "-");
+             cur_hash);
     return ESP_OK;
 }
