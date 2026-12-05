@@ -14,6 +14,7 @@
 #include "../include/bt_config.h"
 
 #include <string.h>
+#include <stdio.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
@@ -96,13 +97,17 @@ static void send_json(cJSON *obj)
         ESP_LOGE(TAG, "cJSON_PrintUnformatted failed");
         return;
     }
-    if (strlen(str) > BT_MAX_DATA_LEN) {
-        ESP_LOGE(TAG, "reply too long (%u bytes), dropped", (unsigned)strlen(str));
-    } else {
-        esp_err_t err = bt_send_string(str);
-        if (err != ESP_OK) {
-            ESP_LOGW(TAG, "send failed: %s (对端可能未订阅 TX / 已断开)", esp_err_to_name(err));
-        }
+    /* 协议约定单行 JSON 以 '\n' 结尾: 对端(网页/nRF)按行切分, 缺结尾符会一直收不到完整消息 */
+    char buf[BT_MAX_DATA_LEN];
+    int n = snprintf(buf, sizeof(buf), "%s\n", str);
+    cJSON_free(str);
+    if (n < 0 || n >= (int)sizeof(buf)) {
+        ESP_LOGE(TAG, "reply too long, dropped");
+        return;
+    }
+    esp_err_t err = bt_send_string(buf);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "send failed: %s (对端可能未订阅 TX / 已断开)", esp_err_to_name(err));
     }
 }
 
