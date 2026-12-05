@@ -654,6 +654,18 @@ esp_err_t bt_config_init(void)
         return err;
     }
 
+    /* 5. NVS 有配网记录则上电自动连 WiFi → 联网后自动拉画面刷屏。
+     *    独立设备形态: 上电即用, 无需网页/手机重新配网。 */
+    if (wifi_service_has_credentials()) {
+        s_connecting = true;
+        work_cmd_t cmd = WORK_CMD_CONNECT;
+        if (xQueueSend(s_work_queue, &cmd, 0) == pdTRUE) {
+            ESP_LOGI(TAG, "credentials found in NVS, auto-connecting WiFi...");
+        } else {
+            s_connecting = false;
+        }
+    }
+
     s_initialized = true;
     ESP_LOGI(TAG, "bt_config ready: proto=v%d, adv as \"%s\", ssid %s",
              BT_CFG_PROTO_VERSION, BT_DEVICE_NAME,
