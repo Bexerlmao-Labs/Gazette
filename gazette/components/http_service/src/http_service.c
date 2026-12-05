@@ -1,5 +1,6 @@
 #include <string.h>
 #include "esp_http_client.h"
+#include "esp_crt_bundle.h"
 #include "esp_log.h"
 #include "http_service.h"
 
@@ -52,6 +53,8 @@ static esp_err_t http_request(esp_http_client_method_t method,
         .user_data = user_data,
         .timeout_ms = 10000,
         .buffer_size_tx = 2048,
+        /* HTTPS: 挂全局证书包(Mozilla 根证书)，否则 TLS 握手报 "No CA cert set" 直接失败 */
+        .crt_bundle_attach = esp_crt_bundle_attach,
     };
 
     esp_http_client_handle_t client = esp_http_client_init(&config);

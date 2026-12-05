@@ -738,8 +738,8 @@ export const useDisplayStore = defineStore('display', () => {
       // 已联网 + 已配置后端地址：自动把 url+token 写入固件并拉取一次画面
       const appConfig = useAppConfigStore()
       if (appConfig.backendUrl && wifi.linkConnected) {
+        // syncBackendUrlToDevice 成功后内部会自动触发一次拉取
         await syncBackendUrlToDevice().catch(() => {})
-        await pullFromNetwork().catch(() => {})
       }
     } else {
       ble.cloudMode = 'offline'
@@ -880,6 +880,10 @@ export const useDisplayStore = defineStore('display', () => {
       wifi.deviceUrl = url
       log(`> server_set ${url}${ble.deviceKey ? ' + token' : ''}`)
       notify('后端地址已写入开发板')
+      // url+token 已就绪：WiFi 在线时自动拉取一次云端画面（否则设备永远等不到刷屏）
+      if (wifi.linkConnected) {
+        await pullFromNetwork()
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       log(`! server_set 失败 ${message}`)
