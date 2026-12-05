@@ -18,6 +18,7 @@
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_app_desc.h"
 #include "nvs.h"
 #include "cJSON.h"
@@ -52,6 +53,9 @@ static const char *TAG = "bt_config";
 #define BT_CFG_WORK_PRIO       4
 #define BT_CFG_QUEUE_LEN       4
 
+/* 定时自动拉取云端画面周期: 5 分钟 */
+#define BT_CFG_AUTO_PULL_PERIOD_US  (5LL * 60 * 1000000)
+
 /* 错误码(协议文档 §4, 固定字符串枚举, 只增不改) */
 #define ERR_BAD_JSON     "ERR_BAD_JSON"
 #define ERR_UNKNOWN_CMD  "ERR_UNKNOWN_CMD"
@@ -78,7 +82,10 @@ typedef enum {
 static bool s_initialized = false;
 static QueueHandle_t s_work_queue = NULL;
 static volatile bool s_connecting = false;   /* 仅工作任务与分发线程读写, 且只做一次置位 */
-static volatile bool s_pulling = false;      /* pull_now 防重入 */
+static volatile bool s_pulling = false;      /* pull_now/定时拉取防重入 */
+
+/* 定时自动拉取画面(esp_timer 周期回调, 只投递队列不做耗时操作) */
+static esp_timer_handle_t s_auto_pull_timer = NULL;
 
 /* 蓝牙 FRAME 帧接收状态(仅 NimBLE host 任务读写, 串行安全) */
 static bool s_frame_mode = false;
@@ -190,6 +197,20 @@ static void send_event_wifi_disconnected(void)
 /* ==================================================================
  * 工作任务: 串行执行耗时操作
  * ================================================================== */
+
+/** 定时器回调: 每 5 分钟投递一次拉取命令(联网且已配后端时) */
+static void auto_pull_timer_cb(void *arg)
+{
+    (void)arg;
+    if (!wifi_service_is_connected() || s_pulling || s_server_url[0] == '\0') {
+        return;
+    }
+    s_pulling = true;
+    work_cmd_t cmd = WORK_CMD_PULL;
+    if (xQueueSend(s_work_queue, &cmd, 0) != pdTRUE) {
+        s_pulling = false;
+    }
+}
 
 static void bt_config_worker_task(void *arg)
 {
@@ -652,6 +673,19 @@ esp_err_t bt_config_init(void)
     err = bt_register_on_receive(bt_config_on_receive, NULL);
     if (err != ESP_OK) {
         return err;
+    }
+
+    /* 4.5 定时自动拉取云端画面(5 分钟一次, 联网且已配后端时生效) */
+    if (s_auto_pull_timer == NULL) {
+        const esp_timer_create_args_t timer_args = {
+            .callback = auto_pull_timer_cb,
+            .name = "auto_pull",
+        };
+        if (esp_timer_create(&timer_args, &s_auto_pull_timer) == ESP_OK) {
+            esp_timer_start_periodic(s_auto_pull_timer, BT_CFG_AUTO_PULL_PERIOD_US);
+        } else {
+            ESP_LOGE(TAG, "create auto pull timer failed");
+        }
     }
 
     /* 5. NVS 有配网记录则上电自动连 WiFi → 联网后自动拉画面刷屏。
