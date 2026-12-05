@@ -1,6 +1,7 @@
 import { computed, reactive, ref, shallowRef, watch } from 'vue'
 import { defineStore } from 'pinia'
-import { registerDevice } from '@/utils/cloud-api'
+import { registerDevice, listDevices } from '@/utils/cloud-api'
+import type { CloudDevice } from '@/types/cloud'
 import { useAppConfigStore } from '@/stores/app-config'
 import { flattenPlaced, type PlacedComponent } from '@/components/library/library'
 import { onFontLoaded } from '@/components/library/font'
@@ -55,8 +56,20 @@ const BLE_CHAR_TX = '6e400003-b5a3-f393-e0a9-e50e24dcca9e'
 const BLE_CHUNK = 480   /* MTU 512 - 3 字节 ATT 头, 尽量减少包数 */
 const BLE_CHUNK_DELAY = 15
 
-/** 固件暂不提供 SN, 暂用固定 SN 注册云端 */
+
+/** 固件未上报 SN 时的兑底 SN（固件里也硬编码为同值，见 bt_config.h） */
 const FIXED_DEVICE_SN = 'GAZETTE0001'
+
+/** Web Bluetooth 支持检测：区分「非安全上下文(HTTP)」与「浏览器不支持/未启用」 */
+function detectBleSupport(): { supported: boolean; unsupportedReason: '' | 'insecure' | 'browser' } {
+  if (typeof window !== 'undefined' && window.isSecureContext === false) {
+    return { supported: false, unsupportedReason: 'insecure' }
+  }
+  if (typeof navigator === 'undefined' || !('bluetooth' in navigator)) {
+    return { supported: false, unsupportedReason: 'browser' }
+  }
+  return { supported: true, unsupportedReason: '' }
+}
 
 function clamp(v: number, min: number, max: number) {
   return Math.min(max, Math.max(min, v))
@@ -345,17 +358,26 @@ export const useDisplayStore = defineStore('display', () => {
   const byteSize = computed(() => total.value)
 
   /* ------------------------------------------------------ 蓝牙 (Web BLE) */
+  const bleSupport = detectBleSupport()
   const ble = reactive({
-    supported: typeof navigator !== 'undefined' && 'bluetooth' in navigator,
+    supported: bleSupport.supported,
+    /** 不支持时的原因: 'insecure' 非安全上下文 / 'browser' 浏览器未启用 */
+    unsupportedReason: bleSupport.unsupportedReason,
     connected: false,
     connecting: false,
     deviceName: '',
     sizeReceived: false,
     pushing: false,
-    /** 设备 SN（固件回复，未回复时自动生成） */
+    /** 设备 SN（固件 info 回传，硬编码在固件 bt_config.h；未回传时用固定 SN） */
     sn: '',
+    /** 云端下发的设备密钥（注册/设备列表取得，经 server_set token 写入固件） */
+    deviceKey: '',
     /** 云端模式：'' 未注册 / 'cloud' 已注册 / 'offline' SN 冲突只能离线 */
     cloudMode: '' as '' | 'cloud' | 'offline',
+    /** 云端拉取状态：'' 空闲 / 'pulling' 进行中 / 'updated' 'unchanged' 'failed' 结果 */
+    pullState: '' as string,
+    /** 云端画面当前哈希（page_updated 事件回填） */
+    pageHash: '',
     logs: [] as string[],
   })
 
@@ -420,6 +442,18 @@ export const useDisplayStore = defineStore('display', () => {
         const code = String(m.code ?? '')
         log(`< wifi_failed ${code}`)
         notify(`WiFi 连接失败：${code}`)
+      } else if (event === 'page_updated') {
+        ble.pageHash = String(m.hash ?? '')
+        ble.pullState = 'updated'
+        log(`< page_updated ${ble.pageHash}`)
+        notify('云端画面已更新到屏幕')
+      } else if (event === 'page_unchanged') {
+        ble.pullState = 'unchanged'
+        log('< page_unchanged 云端画面无变化')
+      } else if (event === 'pull_failed') {
+        ble.pullState = 'failed'
+        log(`< pull_failed ${m.code ?? ''} ${m.msg ?? ''}`)
+        notify(`云端拉取失败：${m.code ?? '未知错误'}`)
       } else if (event === 'wifi_disconnected') {
         wifi.linkConnected = false
         wifi.ip = ''
@@ -528,7 +562,10 @@ export const useDisplayStore = defineStore('display', () => {
     ble.pushing = false
     ble.sizeReceived = false
     ble.sn = ''
+    ble.deviceKey = ''
     ble.cloudMode = ''
+    ble.pullState = ''
+    ble.pageHash = ''
   }
 
   function onGattDisconnected() {
@@ -573,6 +610,11 @@ export const useDisplayStore = defineStore('display', () => {
         const info = await sendCommand('info')
         if (info.status === 'ok') {
           log(`< info fw=${info.fw} model=${info.model} proto=${info.proto}`)
+          // 固件硬编码 SN（bt_config.h），优先采用
+          if (typeof info.sn === 'string' && info.sn) {
+            ble.sn = info.sn
+            log(`< SN ${ble.sn}`)
+          }
           // 设备回传屏幕尺寸则自动同步画布（缺省用当前画布尺寸）
           if (typeof info.width === 'number' && typeof info.height === 'number'
             && info.width > 0 && info.height > 0) {
@@ -599,42 +641,6 @@ export const useDisplayStore = defineStore('display', () => {
       cleanupBle()
     } finally {
       ble.connecting = false
-    }
-  }
-
-  function waitFor(predicate: () => boolean, timeoutMs: number) {
-    return new Promise<void>((resolve) => {
-      const start = Date.now()
-      const timer = setInterval(() => {
-        if (predicate() || Date.now() - start > timeoutMs) {
-          clearInterval(timer)
-          resolve()
-        }
-      }, 100)
-    })
-  }
-
-  /** 蓝牙连接成功后自动向云端注册设备；SN 已存在时降级为离线模式 */
-  async function registerCloudDevice() {
-    // 固件暂不回复 SN: 直接使用固定 SN 注册
-    ble.sn = FIXED_DEVICE_SN
-    log(`> 使用固定 SN ${ble.sn}`)
-
-    try {
-      await registerDevice({
-        sn: ble.sn,
-        name: ble.deviceName || '蓝牙墨水屏',
-        width: width.value,
-        height: height.value,
-      })
-      ble.cloudMode = 'cloud'
-      log('< 云端注册成功，设备已接入云端画面')
-      notify('设备已自动注册到云端')
-    } catch (e) {
-      ble.cloudMode = 'offline'
-      const msg = e instanceof Error ? e.message : String(e)
-      log(`! 云端注册失败 ${msg}（不影响蓝牙推送与配网）`)
-      notify('云端注册失败，当前仅可使用离线模式（蓝牙推送）')
     }
   }
 
@@ -750,7 +756,8 @@ export const useDisplayStore = defineStore('display', () => {
     }
   }
 
-  /** 把前端配置的后端地址（画面来源）通过 server_set 写入开发板（NVS 持久化） */
+  /** 把前端配置的后端地址（画面来源）通过 server_set 写入开发板（NVS 持久化）。
+   *  deviceKey 已取得时一并下发 token，固件拉画面用它做后端鉴权 */
   async function syncBackendUrlToDevice() {
     if (!ble.connected) {
       notify('请先连接蓝牙')
@@ -762,15 +769,49 @@ export const useDisplayStore = defineStore('display', () => {
       return
     }
     try {
-      const r = await sendCommand('server_set', { url })
+      const params: Record<string, unknown> = { url }
+      if (ble.deviceKey) params.token = ble.deviceKey
+      const r = await sendCommand('server_set', params)
       if (r.status !== 'ok') throw new Error(errText(r))
       wifi.deviceUrl = url
-      log(`> server_set ${url}`)
+      log(`> server_set ${url}${ble.deviceKey ? ' + token' : ''}`)
       notify('后端地址已写入开发板')
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       log(`! server_set 失败 ${message}`)
       notify(`写入后端地址失败：${message}`)
+    }
+  }
+
+  /** 触发设备立即从云端拉取画面（pull_now），结果由 page_updated/pull_failed 事件回填 */
+  async function pullFromNetwork() {
+    if (!ble.connected) {
+      notify('请先连接蓝牙')
+      return
+    }
+    if (ble.pullState === 'pulling') return
+    ble.pullState = 'pulling'
+    try {
+      const r = await sendCommand('pull_now', {}, 5000)
+      if (r.status !== 'ok') throw new Error(errText(r))
+      log('> pull_now 已触发，等待设备拉取并刷屏…')
+      notify('设备正在拉取云端画面（刷屏约需 15~22s）')
+      await waitFor(() => ble.pullState === 'updated' || ble.pullState === 'unchanged'
+        || ble.pullState === 'failed', 120000)
+      if (ble.pullState === 'updated') {
+        notify('云端画面已更新到屏幕')
+      } else if (ble.pullState === 'unchanged') {
+        notify('云端画面无变化')
+      } else if (ble.pullState === 'failed') {
+        notify('云端拉取失败，详见日志')
+      } else {
+        notify('等待设备上报超时（设备可能仍在刷屏）')
+      }
+    } catch (error) {
+      ble.pullState = 'failed'
+      const message = error instanceof Error ? error.message : String(error)
+      log(`! pull_now 失败 ${message}`)
+      notify(`拉取失败：${message}`)
     }
   }
 
@@ -867,6 +908,7 @@ export const useDisplayStore = defineStore('display', () => {
     refreshWifiStatus,
     disconnectBoardWifi,
     syncBackendUrlToDevice,
+    pullFromNetwork,
     // 放置组件
     placedComponents,
     selectedPlacedUid,

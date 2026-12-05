@@ -7,6 +7,11 @@ import { useDisplayStore } from '@/stores/display'
 const store = useDisplayStore()
 const router = useRouter()
 
+/** 触发设备从云端拉取画面（pull_now） */
+async function pullCloud() {
+  await store.pullFromNetwork()
+}
+
 onMounted(async () => {
   if (!store.ble.connected) {
     router.replace({ name: 'connect' })
@@ -51,8 +56,22 @@ onMounted(async () => {
           打开网络配置
         </button>
         <button
+          v-if="store.wifi.linkConnected && store.ble.connected"
           class="btn btn--block"
-          :class="{ 'btn--primary': store.wifi.linkConnected }"
+          :class="{ 'btn--primary': store.ble.cloudMode === 'cloud' }"
+          :disabled="store.ble.pullState === 'pulling'"
+          @click="pullCloud"
+        >
+          <PixelIcon name="send" :size="15" />
+          {{
+            store.ble.pullState === 'pulling'
+              ? '拉取中…（刷屏约 15~22s）'
+              : '立即拉取云端画面（pull_now）'
+          }}
+        </button>
+        <button
+          class="btn btn--block"
+          :class="{ 'btn--primary': !store.wifi.linkConnected }"
           @click="router.push({ name: 'canvas' })"
         >
           {{ store.wifi.linkConnected ? '返回工作台' : '稍后再说' }}
