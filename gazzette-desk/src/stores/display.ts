@@ -492,21 +492,31 @@ export const useDisplayStore = defineStore('display', () => {
     if (ble.logs.length > 60) ble.logs.shift()
   }
 
+  /** 全局 GATT 写队列：同一时刻只允许一个写在途。
+   *  Chrome 不排队并发写，两个 writeValue 重叠会报 "GATT operation already in progress"；
+   *  带响应写在设备忙(共存抢射频)时可能滞留数秒，排队后后续写自动等待而非报错。 */
+  let writeChain: Promise<void> = Promise.resolve()
+
   async function writeRaw(text: string, reliable = false) {
-    if (!rxChar) return
-    const chunks = text.match(new RegExp(`[\\s\\S]{1,${BLE_CHUNK}}`, 'g')) ?? []
-    for (const chunk of chunks) {
-      const bytes = new TextEncoder().encode(chunk)
-      if (reliable && rxChar.properties.write) {
-        // 带响应写：ACK + 链路层重传，丢包显式报错
-        await rxChar.writeValueWithResponse(bytes)
-      } else if (rxChar.properties.writeWithoutResponse) {
-        await rxChar.writeValueWithoutResponse(bytes)
-      } else {
-        await rxChar.writeValue(bytes)
+    const run = async () => {
+      if (!rxChar) return
+      const chunks = text.match(new RegExp(`[\\s\\S]{1,${BLE_CHUNK}}`, 'g')) ?? []
+      for (const chunk of chunks) {
+        const bytes = new TextEncoder().encode(chunk)
+        if (reliable && rxChar.properties.write) {
+          // 带响应写：ACK + 链路层重传，丢包显式报错
+          await rxChar.writeValueWithResponse(bytes)
+        } else if (rxChar.properties.writeWithoutResponse) {
+          await rxChar.writeValueWithoutResponse(bytes)
+        } else {
+          await rxChar.writeValue(bytes)
+        }
+        if (chunks.length > 1) await sleep(BLE_CHUNK_DELAY)
       }
-      if (chunks.length > 1) await sleep(BLE_CHUNK_DELAY)
     }
+    const p = writeChain.then(run, run)
+    writeChain = p.then(() => undefined, () => undefined)
+    return p
   }
 
   /** 解析开发板发来的文本行：
@@ -821,7 +831,7 @@ export const useDisplayStore = defineStore('display', () => {
     }
     wifiWriting.value = true
     try {
-      const set = await sendCommand('wifi_set', { ssid: wifi.ssid.trim(), pwd: wifi.password })
+      const set = await sendCommand('wifi_set', { ssid: wifi.ssid.trim(), pwd: wifi.password }, 5000)
       if (set.status !== 'ok') throw new Error(`保存失败：${errText(set)}`)
       log(`> wifi_set "${wifi.ssid.trim()}" ok`)
 
