@@ -695,6 +695,7 @@ export const useDisplayStore = defineStore('display', () => {
     if (!ble.sn) ble.sn = FIXED_DEVICE_SN
     log(`> 使用设备 SN ${ble.sn}`)
 
+    const apiBase = useAppConfigStore().backendUrl || '(同源 /api)'
     let device: CloudDevice | null = null
     try {
       device = await registerDevice({
@@ -704,16 +705,24 @@ export const useDisplayStore = defineStore('display', () => {
         height: height.value,
       })
       log('< 云端注册成功')
-    } catch {
-      // SN 已注册过（409）或其它原因：从设备列表取回（含 deviceKey）
+    } catch (e) {
+      // SN 已注册过（后端 409）属正常，从设备列表取回（含 deviceKey）
+      const message = e instanceof Error ? e.message : String(e)
+      if (/409|已在云端注册/.test(message)) {
+        log(`< 设备已在云端注册过（409），从设备列表取回密钥`)
+      } else {
+        log(`! 云端注册失败: ${message}（API: ${apiBase}/api/device/register）`)
+        notify(`云端注册失败: ${message}，请检查「墨水屏设置」中的后端地址`)
+      }
     }
 
     if (!device || !device.deviceKey) {
       try {
         const devices = await listDevices()
         device = devices.find((d) => d.deviceSn === ble.sn) ?? null
-      } catch {
-        /* 云端不可用 */
+      } catch (e) {
+        const message = e instanceof Error ? e.message : String(e)
+        log(`! 云端设备列表拉取失败: ${message}（API: ${apiBase}/api/device/list）`)
       }
     }
 
