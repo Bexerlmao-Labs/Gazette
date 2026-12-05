@@ -421,7 +421,9 @@ export const useDisplayStore = defineStore('display', () => {
           resolve(m)
         },
       })
-      writeRaw(`${JSON.stringify({ v: 1, id, cmd, ...params })}\n`).catch((e) => {
+      // 命令用带响应的写：链路层 ACK + 重传，避免 BLE/WiFi 共存抢射频时
+      // write-without-response 静默丢失（设备收不到命令 → 只能等超时）
+      writeRaw(`${JSON.stringify({ v: 1, id, cmd, ...params })}\n`, true).catch((e) => {
         clearTimeout(timer)
         pending.delete(id)
         reject(e)
@@ -490,12 +492,15 @@ export const useDisplayStore = defineStore('display', () => {
     if (ble.logs.length > 60) ble.logs.shift()
   }
 
-  async function writeRaw(text: string) {
+  async function writeRaw(text: string, reliable = false) {
     if (!rxChar) return
     const chunks = text.match(new RegExp(`[\\s\\S]{1,${BLE_CHUNK}}`, 'g')) ?? []
     for (const chunk of chunks) {
       const bytes = new TextEncoder().encode(chunk)
-      if (rxChar.properties.writeWithoutResponse || rxChar.writeValueWithoutResponse) {
+      if (reliable && rxChar.properties.write) {
+        // 带响应写：ACK + 链路层重传，丢包显式报错
+        await rxChar.writeValueWithResponse(bytes)
+      } else if (rxChar.properties.writeWithoutResponse) {
         await rxChar.writeValueWithoutResponse(bytes)
       } else {
         await rxChar.writeValue(bytes)
