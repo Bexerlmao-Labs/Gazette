@@ -14,7 +14,6 @@
 #include "../include/bt_config.h"
 
 #include <string.h>
-#include <stdio.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
@@ -97,18 +96,17 @@ static void send_json(cJSON *obj)
         ESP_LOGE(TAG, "cJSON_PrintUnformatted failed");
         return;
     }
-    /* 协议约定单行 JSON 以 '\n' 结尾: 对端(网页/nRF)按行切分, 缺结尾符会一直收不到完整消息 */
-    char buf[BT_MAX_DATA_LEN];
-    int n = snprintf(buf, sizeof(buf), "%s\n", str);
+    /* 直接发堆上字符串, '\n' 由 bt_send_internal 统一追加 —— 不在 C 栈上
+     * 放大缓冲: 本函数(命令回复)跑在 NimBLE host 任务上, 其栈只有数 KB */
+    if (strlen(str) > BT_MAX_DATA_LEN) {
+        ESP_LOGE(TAG, "reply too long (%u bytes), dropped", (unsigned)strlen(str));
+    } else {
+        esp_err_t err = bt_send_string(str);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "send failed: %s (对端可能未订阅 TX / 已断开)", esp_err_to_name(err));
+        }
+    }
     cJSON_free(str);
-    if (n < 0 || n >= (int)sizeof(buf)) {
-        ESP_LOGE(TAG, "reply too long, dropped");
-        return;
-    }
-    esp_err_t err = bt_send_string(buf);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "send failed: %s (对端可能未订阅 TX / 已断开)", esp_err_to_name(err));
-    }
 }
 
 static void reply_ok(int id, const char *cmd)
@@ -524,8 +522,9 @@ static void bt_config_on_receive(const char *data, size_t len, void *user_arg)
         return;
     }
 
-    /* 拷贝后按行切分: 容忍结尾 '\n' 以及一条写入携带多条命令 */
-    char buf[BT_MAX_DATA_LEN + 1];
+    /* 拷贝后按行切分: 容忍结尾 '\n' 以及一条写入携带多条命令。
+     * 用静态缓冲: 本函数只会在 NimBLE host 任务串行执行, 且其栈只有数 KB。 */
+    static char buf[BT_MAX_DATA_LEN + 1];
     memcpy(buf, data, len);
     buf[len] = '\0';
 

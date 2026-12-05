@@ -12,3 +12,6 @@ CONFIG_COMPILER_DISABLE_DEFAULT_ERRORS=y
 # WiFi+BLE 固件 > 1MB, 使用自定义分区表 (partitions.csv, factory 1.5MB)
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# 回复路径(命令应答)在 host 任务栈上执行, 4KB 过紧会栈溢出 panic
+CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=6144
