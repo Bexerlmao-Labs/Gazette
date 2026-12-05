@@ -1,6 +1,6 @@
 import { computed, reactive, ref, shallowRef, watch } from 'vue'
 import { defineStore } from 'pinia'
-import { registerDevice, listDevices } from '@/utils/cloud-api'
+import { registerDevice, listDevices, saveScene, updateDevice } from '@/utils/cloud-api'
 import type { CloudDevice } from '@/types/cloud'
 import { useAppConfigStore } from '@/stores/app-config'
 import { flattenPlaced, type PlacedComponent } from '@/components/library/library'
@@ -311,6 +311,68 @@ export const useDisplayStore = defineStore('display', () => {
     cells.value = next.slice()
     cursor.value = null
     revision.value++
+  }
+
+  /* -------------------------------------------------------- 云端场景保存 */
+  const cloudSaving = ref(false)
+
+  /** 画布（含放置组件图层）渲染为 PNG dataURL，透明底填白 */
+  function renderCanvasPngDataUrl(): string {
+    const c = document.createElement('canvas')
+    c.width = width.value
+    c.height = height.value
+    const ctx = c.getContext('2d')
+    if (!ctx) throw new Error('canvas 2d 不可用')
+    ctx.fillStyle = '#ffffff'
+    ctx.fillRect(0, 0, c.width, c.height)
+    const merged = flattenPlaced(cells.value, width.value, height.value)
+    for (let y = 0; y < height.value; y++) {
+      for (let x = 0; x < width.value; x++) {
+        const color = merged[y * width.value + x]
+        if (color) {
+          ctx.fillStyle = color
+          ctx.fillRect(x, y, 1, 1)
+        }
+      }
+    }
+    return c.toDataURL('image/png')
+  }
+
+  /** 当前画布保存为云端场景，并绑定到已连接的蓝牙设备；
+   *  设备在线时自动拉取，墨水屏立即出新画面 */
+  async function saveSceneToCloud() {
+    if (cloudSaving.value) return
+    cloudSaving.value = true
+    try {
+      const scene = await saveScene({
+        name: `画布 ${new Date().toLocaleString('zh-CN', { hour12: false })}`,
+        width: width.value,
+        height: height.value,
+        baseImageBase64: renderCanvasPngDataUrl(),
+        // 设备端解码约定: bpp2-msb, 编码 0=白 1=黑 2=红（见 page_client get_code）
+        bitmapEncoding: { bits: 2, bitOrder: 'msb', white: '0', black: '1', red: '2', yellow: '', blue: '', green: '' },
+      })
+      log(`< 场景已保存 #${scene.id} ${scene.name}`)
+
+      // 绑定到当前蓝牙设备（云端按 SN 找设备 id）
+      const devices = await listDevices()
+      const dev = devices.find((d) => d.deviceSn === ble.sn)
+      if (!dev) throw new Error('云端未找到当前设备，请先连接蓝牙')
+      await updateDevice(dev.id, { bindScene: true, currentSceneId: scene.id })
+      log(`> 场景 #${scene.id} 已绑定设备 ${ble.sn}`)
+
+      if (ble.connected && wifi.linkConnected) {
+        await pullFromNetwork()
+      } else {
+        notify('画面已保存到云端并绑定设备')
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      log(`! 保存到云端失败: ${message}`)
+      notify(`保存到云端失败: ${message}`)
+    } finally {
+      cloudSaving.value = false
+    }
   }
 
   /* ------------------------------------------------------------- export */
@@ -1039,6 +1101,9 @@ export const useDisplayStore = defineStore('display', () => {
     updatePlaced,
     removePlaced,
     selectPlaced,
+    // 云端场景
+    cloudSaving,
+    saveSceneToCloud,
     // ui
     activeModal,
     openModal,
