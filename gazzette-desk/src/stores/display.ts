@@ -423,11 +423,15 @@ export const useDisplayStore = defineStore('display', () => {
       })
       // 命令用带响应的写：链路层 ACK + 重传，避免 BLE/WiFi 共存抢射频时
       // write-without-response 静默丢失（设备收不到命令 → 只能等超时）
-      writeRaw(`${JSON.stringify({ v: 1, id, cmd, ...params })}\n`, true).catch((e) => {
-        clearTimeout(timer)
-        pending.delete(id)
-        reject(e)
-      })
+      const t0 = Date.now()
+      writeRaw(`${JSON.stringify({ v: 1, id, cmd, ...params })}\n`, true)
+        .then(() => log(`> ${cmd} 写完成(${Date.now() - t0}ms) 等待回复…`))
+        .catch((e) => {
+          clearTimeout(timer)
+          pending.delete(id)
+          log(`! ${cmd} 写失败: ${e instanceof Error ? e.message : String(e)}`)
+          reject(e)
+        })
     })
   }
 
