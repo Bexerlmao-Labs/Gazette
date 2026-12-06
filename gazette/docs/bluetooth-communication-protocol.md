@@ -220,7 +220,40 @@
 3. 拉取成功后设备记 NVS 保存 hash，下次请求自动带上，后端未变化时免传输；
 4. 设备在 `wifi_connected` 事件后会自动触发一次拉取（无需 App 发 `pull_now`）。
 
-### 3.10 预留（暂不实现，App 请勿依赖）
+### 3.10 `mqtt_set` / `mqtt_get` — 配置 MQTT 推送通道 ⭐
+
+配置后设备改为订阅云端 MQTT 推送获取画面（页面更新从“设备轮询”变为“服务端推送”），
+同时设备事件除 BLE 外同步上报到 MQTT。**未配置时自动回落 HTTP 轮询，两者互不影响。**
+
+```json
+→ {"cmd":"mqtt_set", "url":"mqtt://192.168.0.243:1883"}
+← {"cmd":"mqtt_set","status":"ok"}
+→ {"cmd":"mqtt_set", "url":""}                    ← 清除配置（停用 MQTT）
+← {"cmd":"mqtt_set","status":"ok"}
+→ {"cmd":"mqtt_get"}
+← {"cmd":"mqtt_get","status":"ok","url":"mqtt://192.168.0.243:1883","running":true}
+← {"cmd":"mqtt_get","status":"ok","url":null,"running":false}      ← 未配置过
+```
+
+行为约定：
+
+1. `url` 支持 `mqtt://` `mqtts://`（TLS）`ws://` `wss://` 四种 scheme，≤128 字节；
+   空串或 `null` 表示清除配置；写入 NVS（namespace `"srv_cfg"`，键 `"mqtt_url"`），重启后保留；
+2. MQTT 用户名 = 设备 SN，密码 = 设备密钥（`server_set` 的 `token`），无需另行配置；
+3. Topic 约定（与后端 `DeviceMqttService` 一致，见 `docs/mqtt-migration-plan.md`）：
+   - `gazette/{sn}/page`（订阅）页面推送，payload 与 HTTP 响应体完全相同，retain 兜底；
+   - `gazette/{sn}/cmd`（订阅）云端下发指令，格式与 BLE 命令一致（`{"v":1,"id":x,"cmd":...}`）；
+     **WiFi 配网类指令（wifi_set/wifi_connect/wifi_disconnect/wifi_reset/wifi_status）仅支持
+     蓝牙**，走 cmd 通道回 `ERR_BLE_ONLY`（配网发生在设备尚未联网阶段，只能蓝牙近场配置）；
+   - `gazette/{sn}/resp`（发布）指令响应，与 BLE 响应 JSON 相同（含请求 id）；
+   - `gazette/{sn}/event`（发布）设备事件，与 BLE 事件 JSON 相同；
+   - `gazette/{sn}/status`（发布，retain）`online` / `offline`（offline 由 LWT 自动发布）；
+4. WiFi 连接成功后若已配置 MQTT 则自动启动；`mqtt_set` 时若已联网则立即生效；
+5. MQTT 生效期间，5 分钟周期的 HTTP 自动轮询停用（`pull_now` 手动拉取仍可用，
+   经 MQTT cmd 通道或蓝牙均可触发）；
+6. broker 不可达时 esp-mqtt 自动重连，不阻塞 BLE 配网与 HTTP 回落。
+
+### 3.11 预留（暂不实现，App 请勿依赖）
 
 - `wifi_scan` — 扫描周围 AP 列表（e-paper 低功耗场景下收益低，暂缓）。
 - `ota_begin` / `ota_data` / `ota_end` — 蓝牙 OTA 升级，另行文档约定。
@@ -228,6 +261,10 @@
 ## 4. 错误码
 
 固定字符串枚举，只增不改：
+
+| code | 说明 |
+|---|---|
+| `ERR_BLE_ONLY` | WiFi 配网类指令仅支持蓝牙（收到自 MQTT cmd 通道时回） |
 
 | code | 含义 | 典型场景 |
 |------|------|----------|
