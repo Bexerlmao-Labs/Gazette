@@ -26,6 +26,7 @@
 #include "bluetooth.h"
 #include "wifi_service.h"
 #include "page_client.h"
+#include "mqtt_service.h"
 #include "despi_c02.h"
 
 static const char *TAG = "bt_config";
@@ -48,6 +49,9 @@ static const char *TAG = "bt_config";
 #define BT_CFG_SERVER_KEY_NVS   "token"
 #define BT_CFG_MAX_KEY_LEN      128
 
+/* MQTT broker 地址(mqtt_set 命令写入, 空串 = 未启用 MQTT 推送) */
+#define BT_CFG_MQTT_NVS_KEY     "mqtt_url"
+
 /* 工作任务 */
 #define BT_CFG_WORK_STACK      20480   /* page_client_pull 在此任务做 HTTPS TLS 握手(mbedtls 峰值 ~12-16KB), 8KB 会栈溢出 panic 重启 */
 #define BT_CFG_WORK_PRIO       4
@@ -69,6 +73,7 @@ static const char *TAG = "bt_config";
 #define ERR_BUSY         "ERR_BUSY"
 #define ERR_NO_SERVER    "ERR_NO_SERVER"
 #define ERR_NO_AUTH      "ERR_NO_AUTH"
+#define ERR_BLE_ONLY     "ERR_BLE_ONLY"   /* WiFi 配网类指令仅支持蓝牙(收到自 MQTT cmd 时) */
 
 /* ============================ 内部状态 ============================ */
 
@@ -77,7 +82,16 @@ typedef enum {
     WORK_CMD_CONNECT = 1,        /* wifi_service_connect() (阻塞至拿到 IP 或超时) */
     WORK_CMD_PULL,               /* page_client_pull() (HTTP 拉取 + 刷屏) */
     WORK_CMD_FRAME_REFRESH,      /* 蓝牙 FRAME 帧接收完毕, 刷屏 */
+    WORK_CMD_MQTT_PAGE,          /* MQTT 推送页面就绪, page_client_apply() 解码刷屏 */
+    WORK_CMD_MQTT_CMD,           /* MQTT 下发指令, dispatch() 处理(响应走 resp topic) */
 } work_cmd_t;
+
+/** 工作队列条目(MQTT 页面/指令需要携带缓冲, 缓冲所有权随队列移交, 处理方 free) */
+typedef struct {
+    work_cmd_t cmd;
+    char  *page_buf;             /* WORK_CMD_MQTT_PAGE/MQTT_CMD: 页面/指令 JSON(NUL 结尾) */
+    size_t page_len;
+} work_item_t;
 
 static bool s_initialized = false;
 static QueueHandle_t s_work_queue = NULL;
@@ -97,11 +111,18 @@ static char s_server_url[BT_CFG_MAX_URL_LEN + 1] = "";
 /* 设备密钥(RAM 缓存, 启动时从 NVS 加载; 写入走 server_set 的 token 字段) */
 static char s_device_key[BT_CFG_MAX_KEY_LEN + 1] = "";
 
+/* MQTT broker 地址(RAM 缓存, 启动时从 NVS 加载; 写入走 mqtt_set) */
+static char s_mqtt_url[BT_CFG_MAX_URL_LEN + 1] = "";
+
+/* 当前正处理的命令来自 MQTT cmd 通道时置位: 响应走 resp topic 而非 BLE */
+static bool s_reply_via_mqtt = false;
+
 /* ==================================================================
  * 发送辅助
  * ================================================================== */
 
-/** 将 JSON 对象序列化为单行字符串并通过 NUS TX 发送(失败仅记日志) */
+/** 将 JSON 对象序列化为单行字符串并发送(失败仅记日志):
+ *  BLE 命令 → NUS TX; MQTT cmd 通道的命令 → resp topic(响应路由) */
 static void send_json(cJSON *obj)
 {
     char *str = cJSON_PrintUnformatted(obj);
@@ -109,14 +130,25 @@ static void send_json(cJSON *obj)
         ESP_LOGE(TAG, "cJSON_PrintUnformatted failed");
         return;
     }
-    /* 直接发堆上字符串, '\n' 由 bt_send_internal 统一追加 —— 不在 C 栈上
-     * 放大缓冲: 本函数(命令回复)跑在 NimBLE host 任务上, 其栈只有数 KB */
-    if (strlen(str) > BT_MAX_DATA_LEN) {
-        ESP_LOGE(TAG, "reply too long (%u bytes), dropped", (unsigned)strlen(str));
+    if (s_reply_via_mqtt) {
+        if (mqtt_service_is_running()) {
+            esp_err_t err = mqtt_service_publish_resp(str);
+            if (err != ESP_OK) {
+                ESP_LOGW(TAG, "mqtt resp publish failed: %s", esp_err_to_name(err));
+            }
+        } else {
+            ESP_LOGW(TAG, "mqtt stopped, resp dropped");
+        }
     } else {
-        esp_err_t err = bt_send_string(str);
-        if (err != ESP_OK) {
-            ESP_LOGW(TAG, "send failed: %s (对端可能未订阅 TX / 已断开)", esp_err_to_name(err));
+        /* 直接发堆上字符串, '\n' 由 bt_send_internal 统一追加 —— 不在 C 栈上
+         * 放大缓冲: 本函数(命令回复)跑在 NimBLE host 任务上, 其栈只有数 KB */
+        if (strlen(str) > BT_MAX_DATA_LEN) {
+            ESP_LOGE(TAG, "reply too long (%u bytes), dropped", (unsigned)strlen(str));
+        } else {
+            esp_err_t err = bt_send_string(str);
+            if (err != ESP_OK) {
+                ESP_LOGW(TAG, "send failed: %s (对端可能未订阅 TX / 已断开)", esp_err_to_name(err));
+            }
         }
     }
     cJSON_free(str);
@@ -194,6 +226,64 @@ static void send_event_wifi_disconnected(void)
     ESP_LOGI(TAG, "event: wifi_disconnected");
 }
 
+/* ------------------------- MQTT 推送通道对接 ------------------------- */
+
+static void handle_mqtt_cmd(char *json, size_t len);   /* 实现在命令处理段(需 dispatch/reply_err) */
+
+/** mqtt_service 页面就绪回调: 投递到工作任务做解码刷屏(与 HTTP 拉取同栈同串行化) */
+static void on_mqtt_page(char *json, size_t len)
+{
+    work_item_t item = { .cmd = WORK_CMD_MQTT_PAGE, .page_buf = json, .page_len = len };
+    if (xQueueSend(s_work_queue, &item, 0) != pdTRUE) {
+        ESP_LOGE(TAG, "work queue full, mqtt page dropped");
+        free(json);   /* 队列满时缓冲所有权归本回调, 就地释放 */
+    }
+}
+
+/** mqtt_service 指令回调: 投递到工作任务处理(不在 esp-mqtt 任务里碰 NVS/停止 client) */
+static void on_mqtt_cmd(char *json, size_t len)
+{
+    work_item_t item = { .cmd = WORK_CMD_MQTT_CMD, .page_buf = json, .page_len = len };
+    if (xQueueSend(s_work_queue, &item, 0) != pdTRUE) {
+        ESP_LOGE(TAG, "work queue full, mqtt cmd dropped");
+        free(json);
+    }
+}
+
+/** page_client 事件 sink: MQTT 运行中则同步转发一份到 gazette/{sn}/event */
+static void mqtt_event_sink(const char *json)
+{
+    if (mqtt_service_is_running()) {
+        mqtt_service_publish_event(json);
+    }
+}
+
+/** MQTT 已配置且 WiFi 已联网时启动 mqtt_service(重复调用安全) */
+static void mqtt_start_if_configured(void)
+{
+    if (s_mqtt_url[0] == '\0' || !wifi_service_is_connected()) {
+        return;
+    }
+    if (mqtt_service_is_running()) {
+        return;
+    }
+    char sn[33];
+    bt_config_get_device_sn(sn, sizeof(sn));
+    mqtt_service_config_t cfg = {
+        .broker_url = s_mqtt_url,
+        .device_sn = sn,
+        .device_key = s_device_key,
+        .on_page = on_mqtt_page,
+        .on_cmd = on_mqtt_cmd,
+    };
+    esp_err_t err = mqtt_service_start(&cfg);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "mqtt service started: %s", s_mqtt_url);
+    } else {
+        ESP_LOGE(TAG, "mqtt service start failed: %s", esp_err_to_name(err));
+    }
+}
+
 /* ==================================================================
  * 工作任务: 串行执行耗时操作
  * ================================================================== */
@@ -205,28 +295,33 @@ static void auto_pull_timer_cb(void *arg)
     if (!wifi_service_is_connected() || s_pulling || s_server_url[0] == '\0') {
         return;
     }
+    if (mqtt_service_is_running()) {
+        return;   /* MQTT 推送模式下页面由 broker 推送, 不再 HTTP 轮询 */
+    }
     s_pulling = true;
-    work_cmd_t cmd = WORK_CMD_PULL;
-    if (xQueueSend(s_work_queue, &cmd, 0) != pdTRUE) {
+    work_item_t item = { .cmd = WORK_CMD_PULL };
+    if (xQueueSend(s_work_queue, &item, 0) != pdTRUE) {
         s_pulling = false;
     }
 }
 
 static void bt_config_worker_task(void *arg)
 {
-    work_cmd_t cmd;
+    work_item_t item;
     (void)arg;
 
     for (;;) {
-        if (xQueueReceive(s_work_queue, &cmd, portMAX_DELAY) != pdTRUE) {
+        if (xQueueReceive(s_work_queue, &item, portMAX_DELAY) != pdTRUE) {
             continue;
         }
-        switch (cmd) {
+        switch (item.cmd) {
         case WORK_CMD_CONNECT: {
             esp_err_t err = wifi_service_connect();   /* 阻塞至拿到 IP / 失败 / 超时 */
             if (err == ESP_OK) {
                 send_event_wifi_connected();
-                /* 联网成功后自动拉取一次云端画面(后端未配置时仅上报失败事件) */
+                /* MQTT 已配置则先启动(broker 推送画面); HTTP 拉取一次作为引导,
+                 * 两通道页面内容一致, 重复刷屏被 hash 比对自然去重 */
+                mqtt_start_if_configured();
                 page_client_pull();
             } else if (err == ESP_ERR_TIMEOUT) {
                 send_event_wifi_failed(ERR_WIFI_TIMEOUT, "connect timeout");
@@ -243,6 +338,13 @@ static void bt_config_worker_task(void *arg)
             break;
         case WORK_CMD_FRAME_REFRESH:
             despi_c02_refresh();                      /* 蓝牙 FRAME 接收完毕, 刷屏 */
+            break;
+        case WORK_CMD_MQTT_PAGE:
+            /* 结果由 page_client 事件上报(同 BLE + MQTT 转发); 缓冲所有权移交 apply */
+            page_client_apply(item.page_buf, item.page_len);
+            break;
+        case WORK_CMD_MQTT_CMD:
+            handle_mqtt_cmd(item.page_buf, item.page_len);
             break;
         default:
             break;
@@ -336,8 +438,8 @@ static void handle_wifi_connect(int id)
     }
 
     s_connecting = true;
-    work_cmd_t cmd = WORK_CMD_CONNECT;
-    if (xQueueSend(s_work_queue, &cmd, 0) != pdTRUE) {
+    work_item_t item = { .cmd = WORK_CMD_CONNECT };
+    if (xQueueSend(s_work_queue, &item, 0) != pdTRUE) {
         s_connecting = false;
         reply_err(id, "wifi_connect", ERR_BUSY, "work queue full");
         return;
@@ -495,13 +597,88 @@ static void handle_pull_now(int id)
         return;
     }
     s_pulling = true;
-    work_cmd_t cmd = WORK_CMD_PULL;
-    if (xQueueSend(s_work_queue, &cmd, 0) != pdTRUE) {
+    work_item_t item = { .cmd = WORK_CMD_PULL };
+    if (xQueueSend(s_work_queue, &item, 0) != pdTRUE) {
         s_pulling = false;
         reply_err(id, "pull_now", ERR_BUSY, "work queue full");
         return;
     }
     reply_ok(id, "pull_now");
+}
+
+/* ------------------------- MQTT 推送配置 ------------------------- */
+
+/**
+ * mqtt_set: 配置/清除 MQTT broker 地址
+ *   {"v":1,"id":x,"cmd":"mqtt_set","url":"mqtt://192.168.0.243:1883"}
+ *   url 为空串或 null = 清除(停用 MQTT, 回落 HTTP 轮询)
+ * 支持 mqtt:// mqtts:// ws:// wss:// 四种 scheme; 用户名/密码复用设备 SN 与 token。
+ */
+static void handle_mqtt_set(int id, cJSON *root)
+{
+    cJSON *url = cJSON_GetObjectItem(root, "url");
+    const char *u = "";
+    if (cJSON_IsString(url) && url->valuestring[0] != '\0') {
+        u = url->valuestring;
+        if (strncmp(u, "mqtt://", 7) != 0 && strncmp(u, "mqtts://", 8) != 0 &&
+            strncmp(u, "ws://", 5) != 0 && strncmp(u, "wss://", 6) != 0) {
+            reply_err(id, "mqtt_set", ERR_INVALID_ARG,
+                      "url must start with mqtt:// mqtts:// ws:// or wss://");
+            return;
+        }
+        if (strlen(u) > BT_CFG_MAX_URL_LEN) {
+            reply_err(id, "mqtt_set", ERR_TOO_LONG, NULL);
+            return;
+        }
+    }
+
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(BT_CFG_SERVER_NVS_NS, NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        err = (u[0] == '\0')
+              ? nvs_erase_key(h, BT_CFG_MQTT_NVS_KEY)   /* 未配置过时视为成功 */
+              : nvs_set_str(h, BT_CFG_MQTT_NVS_KEY, u);
+        if (err == ESP_OK) {
+            err = nvs_commit(h);
+        }
+        nvs_close(h);
+    }
+    if (err != ESP_OK && !(u[0] == '\0' && err == ESP_ERR_NVS_NOT_FOUND)) {
+        reply_err(id, "mqtt_set", ERR_NVS, esp_err_to_name(err));
+        return;
+    }
+
+    strlcpy(s_mqtt_url, u, sizeof(s_mqtt_url));
+    /* 先回 ack 再应用变更: 经 MQTT 改 broker 地址时, 响应发出时 client 需仍在运行 */
+    reply_ok(id, "mqtt_set");
+    if (s_mqtt_url[0] == '\0') {
+        mqtt_service_stop();   /* 幂等, 未运行时为 no-op */
+        ESP_LOGI(TAG, "mqtt url cleared (fallback to http polling)");
+    } else {
+        /* 地址变更时先停旧连接再启动, 确保新地址生效 */
+        mqtt_service_stop();
+        mqtt_start_if_configured();
+        ESP_LOGI(TAG, "mqtt url saved: %s", s_mqtt_url);
+    }
+}
+
+/** mqtt_get: 查询 MQTT broker 地址与运行状态 */
+static void handle_mqtt_get(int id)
+{
+    cJSON *r = cJSON_CreateObject();
+    if (!r) return;
+    cJSON_AddNumberToObject(r, "v", BT_CFG_PROTO_VERSION);
+    if (id > 0) cJSON_AddNumberToObject(r, "id", id);
+    cJSON_AddStringToObject(r, "cmd", "mqtt_get");
+    cJSON_AddStringToObject(r, "status", "ok");
+    if (s_mqtt_url[0] != '\0') {
+        cJSON_AddStringToObject(r, "url", s_mqtt_url);
+    } else {
+        cJSON_AddNullToObject(r, "url");
+    }
+    cJSON_AddBoolToObject(r, "running", mqtt_service_is_running());
+    send_json(r);
+    cJSON_Delete(r);
 }
 
 /** 分发单条已解析的请求 */
@@ -535,8 +712,57 @@ static void dispatch(cJSON *root)
     else if (strcmp(cmd, "wifi_reset") == 0)     handle_wifi_reset(id);
     else if (strcmp(cmd, "server_set") == 0)     handle_server_set(id, root);
     else if (strcmp(cmd, "server_get") == 0)     handle_server_get(id);
+    else if (strcmp(cmd, "mqtt_set") == 0)       handle_mqtt_set(id, root);
+    else if (strcmp(cmd, "mqtt_get") == 0)       handle_mqtt_get(id);
     else if (strcmp(cmd, "pull_now") == 0)       handle_pull_now(id);
     else reply_err(id, cmd, ERR_UNKNOWN_CMD, NULL);
+}
+
+/**
+ * MQTT cmd 通道命令白名单: WiFi 配网类指令仅支持蓝牙(用户约定), 走 MQTT 回 ERR_BLE_ONLY。
+ * 理由: 配网发生在设备尚未联网/未接入 MQTT 的阶段, 只能依赖蓝牙近场配置。
+ */
+static bool cmd_allowed_via_mqtt(const char *cmd)
+{
+    return strcmp(cmd, "ping") == 0 || strcmp(cmd, "info") == 0 ||
+           strcmp(cmd, "server_set") == 0 || strcmp(cmd, "server_get") == 0 ||
+           strcmp(cmd, "mqtt_set") == 0 || strcmp(cmd, "mqtt_get") == 0 ||
+           strcmp(cmd, "pull_now") == 0;
+}
+
+/** MQTT cmd 通道命令处理(工作任务上下文): 复用 BLE 命令分发, 响应改走 resp topic */
+static void handle_mqtt_cmd(char *json, size_t len)
+{
+    (void)len;
+    cJSON *root = cJSON_Parse(json);
+    free(json);   /* 缓冲所有权在本函数终结 */
+    if (root == NULL) {
+        ESP_LOGW(TAG, "mqtt cmd unparseable");
+        return;
+    }
+
+    int id = 0;
+    cJSON *jid = cJSON_GetObjectItem(root, "id");
+    if (cJSON_IsNumber(jid)) {
+        int v = (int)jid->valuedouble;
+        id = (v > 0 && v <= 65535) ? v : 0;
+    }
+    const char *cmd = cJSON_GetStringValue(cJSON_GetObjectItem(root, "cmd"));
+    if (cmd == NULL) {
+        reply_err(id, "", ERR_BAD_JSON, "missing cmd");
+        cJSON_Delete(root);
+        return;
+    }
+    if (!cmd_allowed_via_mqtt(cmd)) {
+        reply_err(id, cmd, ERR_BLE_ONLY, "wifi commands are bluetooth-only");
+        cJSON_Delete(root);
+        return;
+    }
+
+    s_reply_via_mqtt = true;
+    dispatch(root);
+    s_reply_via_mqtt = false;
+    cJSON_Delete(root);
 }
 
 /* ==================================================================
@@ -579,8 +805,8 @@ static void process_line(char *line)
     if (strcmp(line, "END") == 0 && s_frame_mode) {
         s_frame_mode = false;
         ESP_LOGI(TAG, "FRAME received: %d rows, refresh queued", s_frame_row);
-        work_cmd_t cmd = WORK_CMD_FRAME_REFRESH;
-        xQueueSend(s_work_queue, &cmd, 0);
+        work_item_t item = { .cmd = WORK_CMD_FRAME_REFRESH };
+        xQueueSend(s_work_queue, &item, 0);
         return;
     }
     if (strcmp(line, "FRAME") == 0) {
@@ -645,7 +871,7 @@ esp_err_t bt_config_init(void)
         return ESP_OK;
     }
 
-    /* 0. 从 NVS 加载后端服务地址与设备密钥(未配置则保持空串) */
+    /* 0. 从 NVS 加载后端服务地址、设备密钥与 MQTT 地址(未配置则保持空串) */
     nvs_handle_t h;
     if (nvs_open(BT_CFG_SERVER_NVS_NS, NVS_READONLY, &h) == ESP_OK) {
         size_t len = sizeof(s_server_url);
@@ -654,6 +880,8 @@ esp_err_t bt_config_init(void)
         }
         len = sizeof(s_device_key);
         nvs_get_str(h, BT_CFG_SERVER_KEY_NVS, s_device_key, &len);
+        len = sizeof(s_mqtt_url);
+        nvs_get_str(h, BT_CFG_MQTT_NVS_KEY, s_mqtt_url, &len);
         nvs_close(h);
     }
 
@@ -671,7 +899,7 @@ esp_err_t bt_config_init(void)
 
     /* 3. 工作队列 + 任务 */
     if (s_work_queue == NULL) {
-        s_work_queue = xQueueCreate(BT_CFG_QUEUE_LEN, sizeof(work_cmd_t));
+        s_work_queue = xQueueCreate(BT_CFG_QUEUE_LEN, sizeof(work_item_t));
         if (s_work_queue == NULL) {
             return ESP_ERR_NO_MEM;
         }
@@ -691,6 +919,9 @@ esp_err_t bt_config_init(void)
         return err;
     }
 
+    /* 4.2 注册页面事件 sink: MQTT 运行中把事件同步转发到 gazette/{sn}/event */
+    page_client_set_event_sink(mqtt_event_sink);
+
     /* 4.5 定时自动拉取云端画面(5 分钟一次, 联网且已配后端时生效) */
     if (s_auto_pull_timer == NULL) {
         const esp_timer_create_args_t timer_args = {
@@ -708,8 +939,8 @@ esp_err_t bt_config_init(void)
      *    独立设备形态: 上电即用, 无需网页/手机重新配网。 */
     if (wifi_service_has_credentials()) {
         s_connecting = true;
-        work_cmd_t cmd = WORK_CMD_CONNECT;
-        if (xQueueSend(s_work_queue, &cmd, 0) == pdTRUE) {
+        work_item_t item = { .cmd = WORK_CMD_CONNECT };
+        if (xQueueSend(s_work_queue, &item, 0) == pdTRUE) {
             ESP_LOGI(TAG, "credentials found in NVS, auto-connecting WiFi...");
         } else {
             s_connecting = false;

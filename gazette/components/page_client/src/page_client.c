@@ -57,6 +57,14 @@ static uint8_t s_plane_red[DESPI_C02_WIDTH * DESPI_C02_HEIGHT / 8];
 static char s_last_hash[PAGE_HASH_LEN + 1] = "";
 static bool s_hash_loaded = false;
 
+/* 页面事件接收器(MQTT 转发), bt_config 初始化时注册 */
+static page_event_sink_fn_t s_event_sink = NULL;
+
+void page_client_set_event_sink(page_event_sink_fn_t sink)
+{
+    s_event_sink = sink;
+}
+
 /* ============================ 事件上报 ============================ */
 
 static void send_event(const char *event, const char *code, const char *msg,
@@ -77,6 +85,10 @@ static void send_event(const char *event, const char *code, const char *msg,
             ESP_LOGE(TAG, "event too long, dropped");
         } else {
             bt_send_string(str);   /* 蓝牙未连接时内部仅记日志, 不影响流程 */
+        }
+        /* MQTT 转发(sink 内部 publish 为入 outbox 拷贝, 可同步调用) */
+        if (s_event_sink) {
+            s_event_sink(str);
         }
         cJSON_free(str);
     }
@@ -325,8 +337,22 @@ esp_err_t page_client_pull(void)
         return ESP_FAIL;
     }
 
+    /* 解析/刷屏与 MQTT 推送通道共用 page_client_apply */
+    return page_client_apply(resp, resp_len);
+}
+
+/**
+ * 页面 JSON 解析 + base64 原地解码 + 刷屏(MQTT 通道入口, HTTP 通道经 pull 调入)。
+ * json 缓冲所有权移交本函数, 所有路径都会 free(json);
+ * 调用方保证 json 为 NUL 结尾(mqtt_service 攒包时补 '\0')。
+ */
+esp_err_t page_client_apply(char *json, size_t len)
+{
+    char *resp = json;   /* 沿用原实现变量名 */
+    (void)len;
+
     /* ---- 3. 提取 JSON 字段(全部复制到栈上; image 不复制, 稍后原地解码) ---- */
-    ESP_LOGI(TAG, "pull parse: heap free=%u, largest block=%u",
+    ESP_LOGI(TAG, "apply parse: heap free=%u, largest block=%u",
              (unsigned)esp_get_free_heap_size(),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
 

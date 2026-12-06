@@ -1,0 +1,3 @@
+dependencies:
+  # IDF v6 起 esp-mqtt 移出 IDF, 改为组件市场托管
+  espressif/mqtt: "^1.0.0"
