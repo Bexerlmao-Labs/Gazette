@@ -12,6 +12,11 @@ spring:
 server:
   port: 8080
 
+app:
+  mqtt:
+    # MQTT 网关（默认关闭；prod 由环境变量 MQTT_ENABLED 打开）
+    enabled: false
+
 mybatis-plus:
   configuration:
     map-underscore-to-camel-case: true

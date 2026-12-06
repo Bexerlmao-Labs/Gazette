@@ -6,3 +6,11 @@ spring:
 app:
   # prod 环境启用蓝牙连接页
   bluetooth-enabled: true
+  mqtt:
+    # NAS EMQX（docker-compose 环境变量控制，见 deploy/emqx/README.md）
+    enabled: ${MQTT_ENABLED:false}
+    host: ${MQTT_HOST:192.168.0.243}
+    port: ${MQTT_PORT:1883}
+    client-id: ${MQTT_CLIENT_ID:gazette-backend}
+    topic-prefix: ${MQTT_TOPIC_PREFIX:gazette}
+    refresh-interval-minutes: ${MQTT_REFRESH_MINUTES:10}

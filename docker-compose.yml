@@ -41,6 +41,10 @@ services:
       SPRING_DATASOURCE_URL: jdbc:postgresql://${DB_HOST:-postgres}:5432/${DB_NAME:-gazette}
       SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER:-Bexerlmao}
       SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env 中配置 POSTGRES_PASSWORD}
+      # MQTT 网关（NAS EMQX）：gazette-backend 容器经宿主机 LAN IP 访问 1883
+      MQTT_ENABLED: ${MQTT_ENABLED:-true}
+      MQTT_HOST: ${MQTT_HOST:-192.168.0.243}
+      MQTT_PORT: ${MQTT_PORT:-1883}
     logging:
       driver: json-file
       options:

@@ -41,6 +41,11 @@
             <groupId>cn.hutool</groupId>
             <artifactId>hutool-all</artifactId>
         </dependency>
+        <!-- MQTT 客户端（设备画面推送 / 事件接收，对接 NAS EMQX，见 docs/mqtt-migration-plan.md） -->
+        <dependency>
+            <groupId>com.hivemq</groupId>
+            <artifactId>hivemq-mqtt-client</artifactId>
+        </dependency>
     </dependencies>
 
     <properties>

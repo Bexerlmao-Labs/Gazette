@@ -1,6 +1,7 @@
 package cc.bexerlmao.gazette.application.config;
 
 import cc.bexerlmao.gazette.common.web.R;
+import cc.bexerlmao.gazette.module.device.service.GazetteMqttProperties;
 import lombok.RequiredArgsConstructor;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -14,7 +15,7 @@ import java.util.Map;
  */
 @RestController
 @RequestMapping("/api/app-config")
-@EnableConfigurationProperties(AppProperties.class)
+@EnableConfigurationProperties({AppProperties.class, GazetteMqttProperties.class})
 @RequiredArgsConstructor
 public class AppConfigController {
 

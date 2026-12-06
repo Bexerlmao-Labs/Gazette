@@ -3,6 +3,7 @@ package cc.bexerlmao.gazette.module.device.controller;
 import cc.bexerlmao.gazette.common.web.R;
 import cc.bexerlmao.gazette.module.device.dto.SceneSaveRequest;
 import cc.bexerlmao.gazette.module.device.entity.Scene;
+import cc.bexerlmao.gazette.module.device.service.DeviceMqttService;
 import cc.bexerlmao.gazette.module.device.service.SceneService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -21,6 +22,7 @@ import java.util.Map;
 public class SceneController {
 
     private final SceneService sceneService;
+    private final DeviceMqttService mqttService;
 
     @GetMapping("/list")
     public R<List<Scene>> list() {
@@ -34,7 +36,10 @@ public class SceneController {
 
     @PostMapping
     public R<Scene> save(@Valid @RequestBody SceneSaveRequest req) {
-        return R.ok(sceneService.save(req));
+        Scene scene = sceneService.save(req);
+        // 场景内容变化后推送所有绑定该场景的设备（未启用 MQTT 时为 no-op）
+        mqttService.onSceneChanged(scene.getId());
+        return R.ok(scene);
     }
 
     @DeleteMapping("/{id}")
