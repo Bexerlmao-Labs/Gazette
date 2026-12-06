@@ -13,12 +13,24 @@ const backendUrl = ref(appConfig.backendUrl)
 const backendSaved = ref(false)
 const syncing = ref(false)
 
+/** 设备 MQTT broker 地址（保存后配网时随 server_set 一并写入设备） */
+const mqttUrl = ref(appConfig.mqttUrl)
+const mqttSaved = ref(false)
+
 function saveBackend() {
   appConfig.setBackendUrl(backendUrl.value)
   backendUrl.value = appConfig.backendUrl
   backendSaved.value = true
   store.notify('后端地址已保存')
   setTimeout(() => (backendSaved.value = false), 1500)
+}
+
+function saveMqtt() {
+  appConfig.setMqttUrl(mqttUrl.value)
+  mqttUrl.value = appConfig.mqttUrl
+  mqttSaved.value = true
+  store.notify('MQTT 地址已保存')
+  setTimeout(() => (mqttSaved.value = false), 1500)
 }
 
 /** 把后端地址经蓝牙写入开发板（server_set，设备拉画面用） */
@@ -113,14 +125,40 @@ onMounted(() => {
         </button>
         <button
           class="btn btn--primary"
-          :disabled="!store.ble.connected || !appConfig.backendUrl || syncing"
+          :disabled="(!store.ble.connected && !store.isCloudOnline()) || !appConfig.backendUrl || syncing"
           @click="syncBackend"
         >
           <PixelIcon name="send" :size="14" />
-          {{ syncing ? '写入中…' : '写入开发板（server_set）' }}
+          {{ syncing ? '写入中…' : store.ble.connected ? '写入开发板（蓝牙）' : '下发设备（MQTT）' }}
         </button>
       </div>
-      <p v-if="!store.ble.connected" class="hint">连接蓝牙后可把地址写入开发板</p>
+      <p v-if="!store.ble.connected && !store.isCloudOnline()" class="hint">
+        连接蓝牙（配网）或等待设备 MQTT 上线后可写入
+      </p>
+    </div>
+
+    <div class="divider" />
+
+    <!-- 设备 MQTT broker 地址：配网时经蓝牙写入设备，之后指令/画面全部走云端 -->
+    <p class="section-title">设备 MQTT · 指令与画面推送</p>
+    <div class="field">
+      <label class="label" for="mqtt-url">MQTT 地址</label>
+      <input
+        id="mqtt-url"
+        v-model="mqttUrl"
+        class="input"
+        placeholder="mqtt://192.168.0.243:1883（留空 = 不启用，设备走 HTTP 轮询）"
+        spellcheck="false"
+        @keyup.enter="saveMqtt"
+      />
+      <p class="hint">
+        配网时随 server_set 一并经蓝牙写入设备（mqtt_set）；之后指令与画面全部走云端。
+        当前：<code>{{ appConfig.mqttUrl || '未配置' }}</code>
+      </p>
+      <button class="btn" @click="saveMqtt">
+        <PixelIcon :name="mqttSaved ? 'check' : 'plug'" :size="14" />
+        {{ mqttSaved ? '已保存' : '保存 MQTT 地址' }}
+      </button>
     </div>
 
     <div v-if="store.ble.logs.length" class="term">

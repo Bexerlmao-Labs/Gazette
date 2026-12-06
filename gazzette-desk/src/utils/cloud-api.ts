@@ -101,3 +101,19 @@ export function fetchDeviceDisplay(sn: string, key: string, hash?: string) {
   if (hash) q.set('hash', hash)
   return request<DeviceDisplay>(`/api/device/display?${q}`)
 }
+
+/**
+ * 经云端 MQTT 通道下发设备指令（后端 → gazette/{sn}/cmd → 设备 → resp）。
+ * WiFi 配网类指令仅支持蓝牙，走此接口设备会回 ERR_BLE_ONLY。
+ */
+export function sendDeviceCommand(
+  sn: string,
+  cmd: string,
+  params?: Record<string, unknown>,
+  timeoutMs?: number,
+) {
+  return request<Record<string, unknown>>(
+    `/api/device/${encodeURIComponent(sn)}/cmd`,
+    json({ method: 'POST' }, { cmd, params: params ?? {}, timeoutMs }),
+  )
+}

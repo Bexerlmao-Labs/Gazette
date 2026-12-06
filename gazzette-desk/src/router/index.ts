@@ -30,10 +30,9 @@ const router = createRouter({
 
 /**
  * 路由守卫：
- * - 未连接开发板时强制停留在连接页（点击页头「未连接」也会进入连接页，
- *   开发者模式下同样需要先连接蓝牙设备）；
- * - 已连接时从连接页离开进入主界面。
- */
+ * - 已连接蓝牙时从连接页进入主界面；
+ * - 云端模式（设备 MQTT 在线/已注册）不再强制蓝牙连接 —— 蓝牙仅配网用，
+ *   未连接蓝牙也可直接使用工作台（画面与指令走云端 MQTT）。 */
 router.beforeEach(async (to) => {
   const config = useAppConfigStore()
   if (!config.loaded) await config.load()
@@ -47,7 +46,6 @@ router.beforeEach(async (to) => {
     return true
   }
 
-  if (!store.ble.connected && to.name !== 'connect') return { name: 'connect' }
   if (store.ble.connected && to.name === 'connect') return { name: 'canvas' }
   return true
 })

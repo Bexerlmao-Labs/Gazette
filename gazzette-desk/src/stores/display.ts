@@ -1,6 +1,6 @@
 import { computed, reactive, ref, shallowRef, watch } from 'vue'
 import { defineStore } from 'pinia'
-import { registerDevice, listDevices, saveScene, updateDevice } from '@/utils/cloud-api'
+import { registerDevice, listDevices, saveScene, updateDevice, sendDeviceCommand } from '@/utils/cloud-api'
 import type { CloudDevice } from '@/types/cloud'
 import { useAppConfigStore } from '@/stores/app-config'
 import { flattenPlaced, type PlacedComponent } from '@/components/library/library'
@@ -846,6 +846,9 @@ export const useDisplayStore = defineStore('display', () => {
     if (device?.deviceKey) {
       ble.deviceKey = device.deviceKey
       ble.cloudMode = 'cloud'
+      cloud.deviceId = device.id
+      cloud.status = typeof device.status === 'number' ? device.status : -1
+      startCloudPoll()
       log('< 设备已在云端就绪（deviceKey 已取得）')
       // 已联网 + 已配置后端地址：自动把 url+token 写入固件并拉取一次画面
       const appConfig = useAppConfigStore()
@@ -893,6 +896,59 @@ export const useDisplayStore = defineStore('display', () => {
     } finally {
       ble.pushing = false
     }
+  }
+
+  /* ---------------------------------------- 设备云端状态（MQTT 在线）与指令通道 */
+  const cloud = reactive({
+    /** 已注册设备 id（后端 t_device 主键，MQTT 指令下发用） */
+    deviceId: 0,
+    /** MQTT 在线状态: -1 未知 / 0 离线 / 1 在线 / 2 未激活（设备列表轮询回填） */
+    status: -1,
+    /** 最近在线时间 */
+    lastOnlineAt: '',
+  })
+  let cloudPollTimer: ReturnType<typeof setInterval> | undefined
+
+  /** 从设备列表刷新当前设备的云端在线状态 */
+  async function refreshCloudDevice() {
+    if (!ble.sn) return
+    try {
+      const devices = await listDevices()
+      const d = devices.find((x) => x.deviceSn === ble.sn)
+      if (d) {
+        cloud.deviceId = d.id
+        cloud.status = typeof d.status === 'number' ? d.status : -1
+        cloud.lastOnlineAt = d.lastOnlineAt ?? ''
+      }
+    } catch {
+      /* 后端不可用时静默，保留上次状态 */
+    }
+  }
+
+  /** 注册成功后开启低频轮询（15s），页头据此与蓝牙状态并排展示设备在线状态 */
+  function startCloudPoll() {
+    if (cloudPollTimer) return
+    refreshCloudDevice()
+    cloudPollTimer = setInterval(refreshCloudDevice, 15000)
+  }
+
+  /** 经云端 MQTT 通道下发指令（后端 /api/device/{sn}/cmd，cmd/resp 请求-响应）。
+   *  WiFi 配网类指令不支持走此通道（设备回 ERR_BLE_ONLY），配网请连蓝牙。 */
+  async function mqttCommand(
+    cmd: string,
+    params: Record<string, unknown> = {},
+    timeoutMs = 8000,
+  ): Promise<JsonMsg> {
+    if (!ble.sn) throw new Error('设备未注册（缺少 SN）')
+    const resp = (await sendDeviceCommand(ble.sn, cmd, params, timeoutMs)) as JsonMsg
+    log(`< mqtt ${cmd} status=${resp.status ?? '?'}`)
+    if (resp.status !== 'ok') throw new Error(errText(resp))
+    return resp
+  }
+
+  /** 设备当前是否经 MQTT 在线（决定指令走云端还是蓝牙） */
+  function isCloudOnline(): boolean {
+    return cloud.status === 1
   }
 
   /* ---------------------------------------- WiFi 配置（v1 JSON 协议，写入开发板） */
@@ -972,26 +1028,58 @@ export const useDisplayStore = defineStore('display', () => {
     }
   }
 
-  /** 把前端配置的后端地址（画面来源）通过 server_set 写入开发板（NVS 持久化）。
-   *  deviceKey 已取得时一并下发 token，固件拉画面用它做后端鉴权 */
+  /** 把前端配置的后端地址（画面来源）写入开发板（NVS 持久化），并顺带下发 MQTT 地址。
+   *  蓝牙已连接（配网场景）→ 走蓝牙 server_set + mqtt_set；
+   *  设备 MQTT 在线 → 走云端指令通道；都不行则提示先连蓝牙。 */
   async function syncBackendUrlToDevice() {
-    if (!ble.connected) {
-      notify('请先连接蓝牙')
-      return
-    }
     const url = useAppConfigStore().backendUrl
     if (!url) {
       notify('请先在「墨水屏设置」中填写后端地址')
       return
     }
+    const params: Record<string, unknown> = { url }
+    if (ble.deviceKey) params.token = ble.deviceKey
+
+    /* 设备 MQTT 在线时优先走云端通道（蓝牙只用于配网） */
+    if (!ble.connected && isCloudOnline()) {
+      try {
+        await mqttCommand('server_set', params)
+        wifi.deviceUrl = url
+        log(`> server_set ${url}${ble.deviceKey ? ' + token' : ''} (经云端 MQTT)`)
+        notify('后端地址已下发设备（MQTT）')
+        if (useAppConfigStore().mqttUrl) {
+          await mqttCommand('mqtt_set', { url: useAppConfigStore().mqttUrl })
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        log(`! server_set(MQTT) 失败 ${message}`)
+        notify(`写入后端地址失败：${message}`)
+      }
+      return
+    }
+
+    if (!ble.connected) {
+      notify('请先连接蓝牙（配网）或等待设备 MQTT 上线')
+      return
+    }
     try {
-      const params: Record<string, unknown> = { url }
-      if (ble.deviceKey) params.token = ble.deviceKey
       const r = await sendCommand('server_set', params)
       if (r.status !== 'ok') throw new Error(errText(r))
       wifi.deviceUrl = url
       log(`> server_set ${url}${ble.deviceKey ? ' + token' : ''}`)
       notify('后端地址已写入开发板')
+      // 一并下发 MQTT 地址（一次配好，之后指令/画面全部走云端）
+      const mqttUrl = useAppConfigStore().mqttUrl
+      if (mqttUrl) {
+        try {
+          const m = await sendCommand('mqtt_set', { url: mqttUrl })
+          if (m.status !== 'ok') throw new Error(errText(m))
+          log(`> mqtt_set ${mqttUrl}`)
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e)
+          log(`! mqtt_set 失败 ${msg}（不影响 HTTP 轮询）`)
+        }
+      }
       // url+token 已就绪：WiFi 在线时自动拉取一次云端画面（否则设备永远等不到刷屏）
       if (wifi.linkConnected) {
         await pullFromNetwork()
@@ -1003,15 +1091,24 @@ export const useDisplayStore = defineStore('display', () => {
     }
   }
 
-  /** 触发设备立即从云端拉取画面（pull_now），结果由 page_updated/pull_failed 事件回填 */
+  /** 触发设备立即拉取画面（pull_now）：设备 MQTT 在线时走云端指令通道，
+   *  否则回落蓝牙；结果由 page_updated/pull_failed 事件回填（蓝牙）或后端日志（MQTT） */
   async function pullFromNetwork() {
-    if (!ble.connected) {
-      notify('请先连接蓝牙')
-      return
-    }
     if (ble.pullState === 'pulling') return
     ble.pullState = 'pulling'
     try {
+      if (!ble.connected && isCloudOnline()) {
+        /* 云端 MQTT 通道：设备回 ok 即已入队，刷屏结果在后端日志/设备屏上 */
+        await mqttCommand('pull_now', {}, 8000)
+        log('> pull_now 已下发（云端 MQTT），等待设备刷屏…')
+        notify('已下发拉取指令，设备正在刷屏（约 15~22s）')
+        await waitFor(() => false, 25000)
+        ble.pullState = ''
+        return
+      }
+      if (!ble.connected) {
+        throw new Error('设备 MQTT 离线且蓝牙未连接')
+      }
       const r = await sendCommand('pull_now', {}, 5000)
       if (r.status !== 'ok') throw new Error(errText(r))
       log('> pull_now 已触发，等待设备拉取并刷屏…')
@@ -1137,6 +1234,11 @@ export const useDisplayStore = defineStore('display', () => {
     disconnectBoardWifi,
     syncBackendUrlToDevice,
     pullFromNetwork,
+    // 设备云端状态 + MQTT 指令通道
+    cloud,
+    refreshCloudDevice,
+    mqttCommand,
+    isCloudOnline,
     // 放置组件
     placedComponents,
     selectedPlacedUid,

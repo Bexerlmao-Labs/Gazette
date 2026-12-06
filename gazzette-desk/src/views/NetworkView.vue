@@ -13,16 +13,15 @@ async function pullCloud() {
 }
 
 onMounted(async () => {
-  if (!store.ble.connected) {
-    router.replace({ name: 'connect' })
-    return
-  }
-  // 查询开发板网络状态；未联网则自动弹出 WiFi 配置
-  try {
-    await store.refreshWifiStatus()
-    if (!store.wifi.linkConnected) store.openModal('wifi')
-  } catch {
-    store.openModal('wifi')
+  // 蓝牙在线时查询开发板网络状态，未联网则自动弹出 WiFi 配置；
+  // 云端模式下（设备 MQTT 在线）无需蓝牙也能停留在本页
+  if (store.ble.connected) {
+    try {
+      await store.refreshWifiStatus()
+      if (!store.wifi.linkConnected) store.openModal('wifi')
+    } catch {
+      store.openModal('wifi')
+    }
   }
 })
 </script>
@@ -56,7 +55,7 @@ onMounted(async () => {
           打开网络配置
         </button>
         <button
-          v-if="store.wifi.linkConnected && store.ble.connected"
+          v-if="store.wifi.linkConnected || store.isCloudOnline()"
           class="btn btn--block"
           :class="{ 'btn--primary': store.ble.cloudMode === 'cloud' }"
           :disabled="store.ble.pullState === 'pulling'"
@@ -66,7 +65,9 @@ onMounted(async () => {
           {{
             store.ble.pullState === 'pulling'
               ? '拉取中…（刷屏约 15~22s）'
-              : '立即拉取云端画面（pull_now）'
+              : store.ble.connected
+                ? '立即拉取云端画面（蓝牙）'
+                : '立即拉取云端画面（MQTT）'
           }}
         </button>
         <button

@@ -51,15 +51,15 @@ const warnText = computed(() => {
         <div class="gate__step">
           <span class="gate__num">2</span>
           <div>
-            <strong>网页直连</strong>
-            <p>首次使用点击下方按钮，弹窗中只会显示 gazette 设备，选中即可；之后打开页面会自动重连，无需再选</p>
+            <strong>蓝牙只用于配网</strong>
+            <p>连接蓝牙仅为了写入 WiFi、后端地址与 MQTT 地址；日常画面与指令全部走云端 MQTT，无需连蓝牙</p>
           </div>
         </div>
         <div class="gate__step">
           <span class="gate__num">3</span>
           <div>
             <strong>同步信息并注册</strong>
-            <p>连接后自动读取设备信息/网络状态，并向云端注册设备</p>
+            <p>连接后自动读取设备信息/网络状态，并向云端注册设备；配好网即可断开蓝牙，设备后续自动上线</p>
           </div>
         </div>
       </div>

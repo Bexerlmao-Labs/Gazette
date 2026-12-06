@@ -48,19 +48,32 @@ async function onPush() {
     </div>
 
     <div class="hd__right">
-      <!-- 蓝牙状态: 未连接时点击引导连接 -->
+      <!-- 蓝牙状态: 仅配网用，未连接时点击引导连接 -->
       <button
         class="status"
         :class="{ 'is-on': store.ble.connected }"
         type="button"
-        :title="store.ble.connected ? store.ble.deviceName : '点击连接蓝牙设备'"
+        :title="store.ble.connected ? store.ble.deviceName : '蓝牙仅用于配网，点击连接设备'"
         @click="onStatusClick"
       >
         <i class="status__dot" />
         <span class="status__label">{{
-          store.ble.connected ? store.ble.deviceName : '未连接'
+          store.ble.connected ? '蓝牙已连' : '未连接'
         }}</span>
       </button>
+
+      <!-- 设备在线状态（云端 MQTT）：与蓝牙状态并排展示 -->
+      <span
+        v-if="store.cloud.deviceId"
+        class="status status--static"
+        :class="{ 'is-on': store.isCloudOnline() }"
+        :title="store.isCloudOnline()
+          ? '设备已接入云端 MQTT'
+          : `设备离线（最后在线 ${store.cloud.lastOnlineAt || '未知'}）`"
+      >
+        <i class="status__dot" />
+        <span class="status__label">MQTT {{ store.isCloudOnline() ? '在线' : '离线' }}</span>
+      </span>
 
       <!-- 网络配置（含 WiFi + 后端服务地址）：未配置后端时高亮警示 -->
       <button
@@ -193,6 +206,22 @@ async function onPush() {
 
 .status.is-on .status__dot {
   background: var(--accent);
+}
+
+/* 设备在线状态徽标（非按钮） */
+.status--static {
+  cursor: default;
+  border-style: solid;
+}
+
+.status--static:hover {
+  border-color: var(--muted);
+  color: var(--muted);
+}
+
+.status--static.is-on:hover {
+  border-color: var(--ink);
+  color: var(--ink);
 }
 
 /* 网络配置按钮 */

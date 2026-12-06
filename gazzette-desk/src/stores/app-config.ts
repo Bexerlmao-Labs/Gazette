@@ -2,11 +2,21 @@ import { defineStore } from 'pinia'
 import { ref } from 'vue'
 
 const BACKEND_URL_KEY = 'gazette/backend-url'
+const MQTT_URL_KEY = 'gazette/mqtt-url'
 
 /** 从 localStorage 读取已保存的后端地址 */
 function loadBackendUrl(): string {
   try {
     return (localStorage.getItem(BACKEND_URL_KEY) ?? '').trim()
+  } catch {
+    return ''
+  }
+}
+
+/** 从 localStorage 读取设备的 MQTT broker 地址 */
+function loadMqttUrl(): string {
+  try {
+    return (localStorage.getItem(MQTT_URL_KEY) ?? '').trim()
   } catch {
     return ''
   }
@@ -25,6 +35,9 @@ export const useAppConfigStore = defineStore('app-config', () => {
   /** 后端服务地址（含协议与端口，末尾不带 /），空串 = 同源相对路径 */
   const backendUrl = ref(loadBackendUrl())
 
+  /** 设备 MQTT broker 地址（配网时经蓝牙 mqtt_set 写入设备），空串 = 设备不启用 MQTT */
+  const mqttUrl = ref(loadMqttUrl())
+
   /** 保存后端地址；统一去掉末尾斜杠 */
   function setBackendUrl(url: string) {
     const trimmed = url.trim().replace(/\/+$/, '')
@@ -32,6 +45,18 @@ export const useAppConfigStore = defineStore('app-config', () => {
     try {
       if (trimmed) localStorage.setItem(BACKEND_URL_KEY, trimmed)
       else localStorage.removeItem(BACKEND_URL_KEY)
+    } catch {
+      /* 存储不可用时静默 */
+    }
+  }
+
+  /** 保存设备 MQTT broker 地址（mqtt:// 或 mqtts://） */
+  function setMqttUrl(url: string) {
+    const trimmed = url.trim()
+    mqttUrl.value = trimmed
+    try {
+      if (trimmed) localStorage.setItem(MQTT_URL_KEY, trimmed)
+      else localStorage.removeItem(MQTT_URL_KEY)
     } catch {
       /* 存储不可用时静默 */
     }
@@ -59,5 +84,14 @@ export const useAppConfigStore = defineStore('app-config', () => {
     }
   }
 
-  return { loaded, bluetoothEnabled, load, backendUrl, setBackendUrl, apiUrl }
+  return {
+    loaded,
+    bluetoothEnabled,
+    load,
+    backendUrl,
+    setBackendUrl,
+    mqttUrl,
+    setMqttUrl,
+    apiUrl,
+  }
 })
